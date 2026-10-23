@@ -54,9 +54,10 @@ The origin checks for changes about once a minute, so a notification can be that
 The depth is how many levels below the path you want to hear about:
 objects directly in the path are one level down, those in its subdirectories two, and so on.
 
-Each subscription has a client id, your own name for it, which is also the first part of the topic subscribed to.
-The origin keeps the notifications you have not yet received under that id, so running the command again with the same --client-id picks up where you left off.
-If you do not pick one with --client-id, a random one is made.
+Each subscription has a client id, which is also the first part of the topic subscribed to.
+With a token it is the token's subject, so running the command again with a token for the same subject picks up where you left off:
+the origin keeps the notifications you have not yet received under that id.
+Without a token it is random, and a new subscription starts each time.
 Use --verbose to see it, along with the endpoint and topic, before listening starts.
 
 If the path is not publicly readable, the origin requires a token with read access to it, found the same way as for other object commands:
@@ -76,7 +77,6 @@ func init() {
 	subscribeCmd.Flags().StringP("token", "t", "", "Token file to use to subscribe")
 	subscribeCmd.Flags().BoolP("json", "j", false, "Print each notification as a JSON object")
 	subscribeCmd.Flags().Int("depth", 1, "How many levels below the path to hear about; objects directly in the path are one level down")
-	subscribeCmd.Flags().String("client-id", "", "Name for the subscription, the first part of the topic (default: a random id)")
 	subscribeCmd.Flags().BoolP("verbose", "v", false, "Before listening, print the connection endpoint and subscription parameters")
 	subscribeCmd.Flags().Bool("no-listen", false, "Print the endpoint, origins and topic, and exit without connecting")
 	objectCmd.AddCommand(subscribeCmd)
@@ -89,13 +89,12 @@ func subscribeMain(cmd *cobra.Command, args []string) error {
 	}
 
 	depth, _ := cmd.Flags().GetInt("depth")
-	clientID, _ := cmd.Flags().GetString("client-id")
 	verbose, _ := cmd.Flags().GetBool("verbose")
 	asJSON, _ := cmd.Flags().GetBool("json")
 	noListen, _ := cmd.Flags().GetBool("no-listen")
 	tokenLocation, _ := cmd.Flags().GetString("token")
 
-	result, err := client.DoSubscribe(cmd.Context(), args[0], depth, clientID, client.WithTokenLocation(tokenLocation))
+	result, err := client.DoSubscribe(cmd.Context(), args[0], depth, client.WithTokenLocation(tokenLocation))
 	if err != nil {
 		return errors.Wrapf(err, "failed to subscribe to %s", args[0])
 	}

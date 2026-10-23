@@ -28,11 +28,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/sci-ndp/pelican-client-protocol/stomp-server-go/eventsource"
 	"github.com/sci-ndp/pelican-client-protocol/stomp-server-go/notificationserver"
 	"github.com/spf13/pflag"
@@ -59,8 +63,27 @@ func TestSubscribeFlags(t *testing.T) {
 	require.NotNil(t, noListen)
 	assert.Equal(t, "false", noListen.DefValue)
 
-	require.NotNil(t, subscribeCmd.Flags().Lookup("client-id"))
+	assert.Nil(t, subscribeCmd.Flags().Lookup("client-id"), "the client id comes from the token, not a flag")
 	require.NotNil(t, subscribeCmd.Flags().Lookup("json"))
+}
+
+// clientIDLine returns the client id from the "Client ID:" line of a subscription's
+// details.
+func clientIDLine(t *testing.T, details string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^Client ID:\s+(\S+)$`).FindStringSubmatch(details)
+	require.NotNil(t, m, "no client id in %q", details)
+	return m[1]
+}
+
+// subscribeTestToken returns a JWT with the given subject.
+func subscribeTestToken(t *testing.T, subject string) string {
+	t.Helper()
+	tok, err := jwt.NewBuilder().Subject(subject).Expiration(time.Now().Add(time.Hour)).Build()
+	require.NoError(t, err)
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("test-key")))
+	require.NoError(t, err)
+	return string(signed)
 }
 
 func TestWriteSubscriptionDetails(t *testing.T) {
@@ -232,7 +255,7 @@ func TestSubscribeCommandListens(t *testing.T) {
 	})
 	rootCmd.SetContext(ctx)
 	subscribeCmd.SetContext(ctx)
-	rootCmd.SetArgs([]string{"object", "subscribe", "-v", "--depth", "2", "--client-id", "smoke", "pelican://" + host + "/ns/dir"})
+	rootCmd.SetArgs([]string{"object", "subscribe", "-v", "--depth", "2", "pelican://" + host + "/ns/dir"})
 	done := make(chan error, 1)
 	go func() { done <- rootCmd.Execute() }()
 
@@ -264,9 +287,9 @@ func TestSubscribeCommandListens(t *testing.T) {
 	// Standard error carries the connection details, printed before listening.
 	details := stderr.String()
 	assert.Contains(t, details, "Endpoint:            wss://"+host+server_structs.OriginNotifyRoute)
-	assert.Contains(t, details, "Client ID:           smoke")
+	clientID := clientIDLine(t, details)
 	assert.Contains(t, details, "Depth:               2")
-	assert.Contains(t, details, "Topic:               smoke/2/pelican/ns/dir")
+	assert.Contains(t, details, "Topic:               "+clientID+"/2/pelican/ns/dir")
 	assert.Contains(t, details, "Subscription params: 2/pelican/ns/dir")
 	assert.Equal(t, 1, strings.Count(details, "Endpoint:"), "details are printed once, before listening")
 	assert.Contains(t, details, "Listening; press Ctrl-C to stop")
@@ -366,14 +389,15 @@ func TestSubscribeCommandNoListen(t *testing.T) {
 	t.Run("text", func(t *testing.T) {
 		stdout := newCapture(t, &os.Stdout)
 		stderr := newCapture(t, &os.Stderr)
-		require.NoError(t, runSubscribe(t, "--no-listen", "--depth", "3", "--client-id", "probe", "pelican://"+f.host+"/ns/dir"))
+		require.NoError(t, runSubscribe(t, "--no-listen", "--depth", "3", "pelican://"+f.host+"/ns/dir"))
 		stdout.finish()
 		stderr.finish()
 
 		// The details are the command's result, so they are on standard output, and
 		// the command has returned rather than waiting for notifications.
 		assert.Contains(t, stdout.String(), "Endpoint:            wss://"+f.host+server_structs.OriginNotifyRoute)
-		assert.Contains(t, stdout.String(), "Topic:               probe/3/pelican/ns/dir")
+		clientID := clientIDLine(t, stdout.String())
+		assert.Contains(t, stdout.String(), "Topic:               "+clientID+"/3/pelican/ns/dir")
 		assert.Contains(t, stdout.String(), "Subscription params: 3/pelican/ns/dir")
 		assert.NotContains(t, stderr.String(), "Listening")
 		assert.NotContains(t, stdout.String(), "Listening")
@@ -381,15 +405,28 @@ func TestSubscribeCommandNoListen(t *testing.T) {
 
 	t.Run("json", func(t *testing.T) {
 		stdout := newCapture(t, &os.Stdout)
-		require.NoError(t, runSubscribe(t, "--no-listen", "--json", "--client-id", "probe", "pelican://"+f.host+"/ns/dir"))
+		require.NoError(t, runSubscribe(t, "--no-listen", "--json", "pelican://"+f.host+"/ns/dir"))
 		stdout.finish()
 
 		var result client.SubscribeResult
 		require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &result), stdout.String())
-		assert.Equal(t, "probe", result.ClientID)
+		assert.NotEmpty(t, result.ClientID, "without a token the client id is random")
 		assert.Equal(t, 1, result.Depth)
-		assert.Equal(t, "probe/1/pelican/ns/dir", result.Topic)
+		assert.Equal(t, result.ClientID+"/1/pelican/ns/dir", result.Topic)
 		assert.Equal(t, "wss://"+f.host+server_structs.OriginNotifyRoute+"/", result.NotifyUrl)
+	})
+
+	t.Run("token subject names the subscription", func(t *testing.T) {
+		tokenFile := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenFile, []byte(subscribeTestToken(t, "alice@example.org")), 0600))
+		stdout := newCapture(t, &os.Stdout)
+		require.NoError(t, runSubscribe(t, "--no-listen", "--json", "--token", tokenFile, "pelican://"+f.host+"/ns/dir"))
+		stdout.finish()
+
+		var result client.SubscribeResult
+		require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &result), stdout.String())
+		assert.Equal(t, "alice%40example.org", result.ClientID, "the token's subject, URL-escaped")
+		assert.Equal(t, "alice%40example.org/1/pelican/ns/dir", result.Topic)
 	})
 
 	assert.Zero(t, f.connections(), "--no-listen never connects to the notification endpoint")

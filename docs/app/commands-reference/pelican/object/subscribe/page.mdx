@@ -18,9 +18,10 @@ The origin checks for changes about once a minute, so a notification can be that
 The depth is how many levels below the path you want to hear about:
 objects directly in the path are one level down, those in its subdirectories two, and so on.
 
-Each subscription has a client id, your own name for it, which is also the first part of the topic subscribed to.
-The origin keeps the notifications you have not yet received under that id, so running the command again with the same --client-id picks up where you left off.
-If you do not pick one with --client-id, a random one is made.
+Each subscription has a client id, which is also the first part of the topic subscribed to.
+With a token it is the token's subject, so running the command again with a token for the same subject picks up where you left off:
+the origin keeps the notifications you have not yet received under that id.
+Without a token it is random, and a new subscription starts each time.
 Use --verbose to see it, along with the endpoint and topic, before listening starts.
 
 If the path is not publicly readable, the origin requires a token with read access to it, found the same way as for other object commands:
@@ -39,13 +40,12 @@ pelican object subscribe {object} [flags]
 ### Options
 
 ```
-      --client-id string   Name for the subscription, the first part of the topic (default: a random id)
-      --depth int          How many levels below the path to hear about; objects directly in the path are one level down (default 1)
-  -h, --help               help for subscribe
-  -j, --json               Print each notification as a JSON object
-      --no-listen          Print the endpoint, origins and topic, and exit without connecting
-  -t, --token string       Token file to use to subscribe
-  -v, --verbose            Before listening, print the connection endpoint and subscription parameters
+      --depth int      How many levels below the path to hear about; objects directly in the path are one level down (default 1)
+  -h, --help           help for subscribe
+  -j, --json           Print each notification as a JSON object
+      --no-listen      Print the endpoint, origins and topic, and exit without connecting
+  -t, --token string   Token file to use to subscribe
+  -v, --verbose        Before listening, print the connection endpoint and subscription parameters
 ```
 
 ### Options inherited from parent commands

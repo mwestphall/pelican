@@ -29,6 +29,7 @@ import (
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/token"
 )
 
 // SubscribeResult is what the director says about subscribing to object
@@ -44,8 +45,9 @@ type SubscribeResult struct {
 	NotifyUrl string `json:"notifyUrl"`
 	// Origins are the origins the director redirected to, best first.
 	Origins []string `json:"origins"`
-	// ClientID names the subscription.  A subscriber that reconnects with the same
-	// one resumes the events it has not yet acknowledged.
+	// ClientID names the subscription: the token's subject, URL-escaped, if there
+	// is a token, and otherwise a random one.  A subscriber that reconnects with the
+	// same one resumes the events it has not yet acknowledged.
 	ClientID string `json:"clientId"`
 	// Depth is how many levels below the requested path the subscription covers.
 	Depth int `json:"depth"`
@@ -62,8 +64,7 @@ type SubscribeResult struct {
 // DoSubscribe asks the director which origins can notify a subscriber about
 // objects under remoteObject, and works out the topic to subscribe with for the
 // given depth: objects directly in remoteObject are one level down, so depth must
-// be at least 1.  clientID names the subscription and must not contain '/'; if it
-// is empty a random one is made.
+// be at least 1.
 //
 // Like a listing it is a question for origins only; the director answers with
 // redirects and the notify-url of the best origin, and fails if no origin exporting
@@ -75,10 +76,11 @@ type SubscribeResult struct {
 // issuer unless WithAcquireToken(false) is given.  A namespace that does not
 // require a token is subscribed to anonymously unless a credential is found
 // or named; naming one that cannot be read is an error.
-func DoSubscribe(ctx context.Context, remoteObject string, depth int, clientID string, options ...TransferOption) (SubscribeResult, error) {
-	if clientID == "" {
-		clientID = uuid.NewString()
-	}
+//
+// The subscription's client id is made from the credential: its subject, so that
+// the origin can tie the events waiting for a subscriber to the subject they were
+// made for, and a random one when there is no credential.
+func DoSubscribe(ctx context.Context, remoteObject string, depth int, options ...TransferOption) (SubscribeResult, error) {
 	if depth < 1 {
 		return SubscribeResult{}, errors.Errorf("subscription depth must be at least 1, got %d", depth)
 	}
@@ -86,10 +88,6 @@ func DoSubscribe(ctx context.Context, remoteObject string, depth int, clientID s
 	pUrl, err := ParseRemoteAsPUrl(ctx, remoteObject)
 	if err != nil {
 		return SubscribeResult{}, errors.Wrapf(err, "failed to parse remote path: %s", remoteObject)
-	}
-	topic, err := subscriptionTopicFor(pUrl, clientID, depth)
-	if err != nil {
-		return SubscribeResult{}, err
 	}
 
 	query := url.Values(pUrl.Query())
@@ -108,12 +106,20 @@ func DoSubscribe(ctx context.Context, remoteObject string, depth int, clientID s
 	for _, server := range dirResp.ObjectServers {
 		origins = append(origins, originOf(server))
 	}
-	token, err := subscriptionToken(pUrl, &dirResp, options)
+	tok, err := subscriptionToken(pUrl, &dirResp, options)
+	if err != nil {
+		return SubscribeResult{}, err
+	}
+	clientID, err := subscriptionClientID(tok, dirResp.XPelNsHdr.RequireToken)
+	if err != nil {
+		return SubscribeResult{}, err
+	}
+	topic, err := subscriptionTopicFor(pUrl, clientID, depth)
 	if err != nil {
 		return SubscribeResult{}, err
 	}
 	return SubscribeResult{
-		token:        token,
+		token:        tok,
 		Namespace:    dirResp.XPelNsHdr.Namespace,
 		RequireToken: dirResp.XPelNsHdr.RequireToken,
 		NotifyUrl:    dirResp.XPelNsHdr.NotifyUrl.String(),
@@ -122,6 +128,30 @@ func DoSubscribe(ctx context.Context, remoteObject string, depth int, clientID s
 		Depth:        depth,
 		Topic:        topic,
 	}, nil
+}
+
+// subscriptionClientID returns the client id to subscribe with, given the
+// credential in use, which may be "".  With a credential it is the credential's
+// subject, URL-escaped (see server_structs.SubscriptionClientIDForSubject); the
+// origin requires that of a subscription to a path that requires a token.  A
+// credential that does not name a subject is an error if the namespace requires a
+// token, since the origin would refuse the subscription, and otherwise is ignored
+// here.  Without a credential the id is random.
+func subscriptionClientID(tok string, tokenRequired bool) (string, error) {
+	if tok != "" {
+		var subject string
+		claims, err := token.UnsafeParseClaims(tok)
+		if err == nil {
+			subject = claims.Subject()
+		}
+		switch {
+		case subject != "":
+			return server_structs.SubscriptionClientIDForSubject(subject), nil
+		case tokenRequired:
+			return "", errors.New("the token to subscribe with has no subject (sub claim), which the origin needs to name the subscription of a path that requires a token")
+		}
+	}
+	return uuid.NewString(), nil
 }
 
 // subscriptionToken finds the credential to subscribe with, or "" to subscribe
