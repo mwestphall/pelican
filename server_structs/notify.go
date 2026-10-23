@@ -19,6 +19,7 @@
 package server_structs
 
 import (
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -40,6 +41,15 @@ import (
 // The notification server hands everything after the client id to the origin as
 // the subscription's parameters.  This file is where the topic is formatted by
 // clients and read back by origins, so the two cannot disagree.
+
+// SubscriptionClientIDForSubject returns the client id that a subscriber to a
+// path that requires a token must use: the token's subject, URL-escaped so it
+// holds no '/'.  The origin refuses a subscription to such a path whose client id
+// is anything else, so one subject's subscriptions cannot be read or resumed under
+// another's.
+func SubscriptionClientIDForSubject(subject string) string {
+	return url.QueryEscape(subject)
+}
 
 // SubscriptionTopic returns the topic with which the client named clientID
 // subscribes to the objects within depth levels of objPath.

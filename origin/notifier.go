@@ -474,12 +474,14 @@ func (notifyAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request) 
 }
 
 // notifyAuthorizer lets a connection subscribe to a topic only if it could read
-// the topic's object path from the origin.
+// the topic's object path from the origin.  For a path that requires a token, the
+// topic's client id must also be the subject of a token that can read it, so that
+// the queue a subscription's events wait in belongs to the subject it was made for.
 type notifyAuthorizer struct{}
 
 func (notifyAuthorizer) Authorize(p notificationserver.Principal, destination string) bool {
 	// The destination is the topic, which starts with the client id.
-	_, params, found := strings.Cut(strings.TrimPrefix(destination, "/"), "/")
+	clientID, params, found := strings.Cut(strings.TrimPrefix(destination, "/"), "/")
 	if !found {
 		return false
 	}
@@ -488,7 +490,7 @@ func (notifyAuthorizer) Authorize(p notificationserver.Principal, destination st
 		return false
 	}
 	tokens, _ := p.Data.(notifyCredentials)
-	return origin_serve.AuthorizeRead(objPath, tokens)
+	return origin_serve.AuthorizeSubscription(objPath, clientID, tokens)
 }
 
 // mountObjectNotifier serves the notification server fed by source on engine at

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -107,4 +108,31 @@ func TestCapabilitiesNotifyJSON(t *testing.T) {
 	var caps Capabilities
 	require.NoError(t, json.Unmarshal([]byte(`{"Read":true}`), &caps))
 	assert.False(t, caps.Notify)
+}
+
+// A subject becomes a client id that SubscriptionTopic accepts and that can be
+// read back out of a topic: it never holds a '/'.
+func TestSubscriptionClientIDForSubject(t *testing.T) {
+	for _, subject := range []string{"alice", "alice@example.org", "https://idp.example.org/users/alice", "a b/c?d=e&f", "ünï"} {
+		t.Run(subject, func(t *testing.T) {
+			clientID := SubscriptionClientIDForSubject(subject)
+			assert.NotContains(t, clientID, "/")
+			assert.NotEmpty(t, clientID)
+
+			topic, err := SubscriptionTopic(clientID, 2, "pelican", "/ns/dir")
+			require.NoError(t, err)
+			gotID, params, found := strings.Cut(topic, "/")
+			require.True(t, found)
+			assert.Equal(t, clientID, gotID)
+			depth, protocol, objPath, err := ParseSubscriptionParams(params)
+			require.NoError(t, err)
+			assert.Equal(t, 2, depth)
+			assert.Equal(t, "pelican", protocol)
+			assert.Equal(t, "/ns/dir", objPath)
+
+			unescaped, err := url.QueryUnescape(clientID)
+			require.NoError(t, err)
+			assert.Equal(t, subject, unescaped)
+		})
+	}
 }

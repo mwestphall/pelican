@@ -70,6 +70,8 @@ type (
 		Issuer   string
 		// Expiry is the token's exp claim; zero if it has none.
 		Expiry time.Time
+		// Subject is the token's sub claim; empty if it has none.
+		Subject string
 	}
 
 	acls []token_scopes.ResourceScope
@@ -441,9 +443,11 @@ func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tok
 	// and its expiry (getAcls has already verified the signature and validity).
 	issuer := ""
 	var expiry time.Time
+	subject := ""
 	if tok, err := token.UnsafeParseClaims(tokenStr); err == nil {
 		issuer = tok.Issuer()
 		expiry = tok.Expiration()
+		subject = tok.Subject()
 	}
 
 	// Extract user information from the token at cache time (only once)
@@ -460,6 +464,7 @@ func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tok
 		UserInfo: userInfo,
 		Issuer:   issuer,
 		Expiry:   expiry,
+		Subject:  subject,
 	}
 	item := cache.Set(tokenStr, info, ttlcache.DefaultTTL)
 	return item
@@ -583,6 +588,39 @@ func AuthorizeRead(resource string, tokens []string) bool {
 		}
 	}
 	for _, tok := range tokens {
+		if ac.authorize(token_scopes.Wlcg_Storage_Read, resource, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// AuthorizeSubscription reports whether a caller holding tokens, and subscribing
+// under clientID, may be told of changes to resource, a federation path.  A path
+// under an export with public reads is open to anyone, whatever the client id.
+// Otherwise one of the tokens must have a storage.read scope covering the path,
+// and a subject whose client id (see server_structs.SubscriptionClientIDForSubject)
+// is clientID, so that a subscription's queue belongs to the subject it was made
+// for.  A token with no subject never matches.  Tokens are expected to have passed
+// VerifyTokens; an unverified token authorizes nothing.
+func AuthorizeSubscription(resource, clientID string, tokens []string) bool {
+	if AuthorizeRead(resource, nil) {
+		return true
+	}
+	ac := GetAuthConfig()
+	if ac == nil || clientID == "" {
+		return false
+	}
+	resource = path.Clean(resource)
+	for _, tok := range tokens {
+		item := ac.tokenAuthz.Get(tok)
+		if item == nil {
+			continue
+		}
+		subject := item.Value().Subject
+		if subject == "" || server_structs.SubscriptionClientIDForSubject(subject) != clientID {
+			continue
+		}
 		if ac.authorize(token_scopes.Wlcg_Storage_Read, resource, tok) {
 			return true
 		}

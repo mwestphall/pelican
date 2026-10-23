@@ -101,6 +101,41 @@ func TestNotifyAuthorization(t *testing.T) {
 	t.Run("UnverifiedTokenAuthorizesNothing", func(t *testing.T) {
 		assert.False(t, AuthorizeRead("/private/dir", []string{forged}))
 	})
+	t.Run("ClientIDMustBeTokenSubject", func(t *testing.T) {
+		alice := server_structs.SubscriptionClientIDForSubject("alice")
+		assert.True(t, AuthorizeSubscription("/private/dir/obj", alice, []string{readDir}))
+		assert.True(t, AuthorizeSubscription("/private/dir", alice, []string{forged, readDir}))
+		// Another subject's id, a made-up one, and an empty one all fail.
+		assert.False(t, AuthorizeSubscription("/private/dir/obj", server_structs.SubscriptionClientIDForSubject("bob"), []string{readDir}))
+		assert.False(t, AuthorizeSubscription("/private/dir/obj", "random-id", []string{readDir}))
+		assert.False(t, AuthorizeSubscription("/private/dir/obj", "", []string{readDir}))
+		// The subject's token must be the one that can read the path.
+		assert.False(t, AuthorizeSubscription("/private/other", alice, []string{readDir}))
+		// An unverified token has no subject to match.
+		assert.False(t, AuthorizeSubscription("/private/dir/obj", server_structs.SubscriptionClientIDForSubject("mallory"), []string{forged}))
+		// A public path is open to anyone, with any client id and no token.
+		assert.True(t, AuthorizeSubscription("/public/anything", "random-id", nil))
+		assert.True(t, AuthorizeSubscription("/public/anything", "", []string{forged}))
+		// A private path is not, without a token.
+		assert.False(t, AuthorizeSubscription("/private/dir/obj", alice, nil))
+	})
+	t.Run("ClientIDIsTheEscapedSubject", func(t *testing.T) {
+		const subject = "https://idp.example.org/users/alice smith@example.org"
+		tok := createTestToken(t, key, issuer, subject, nil, "storage.read:/")
+		_, valid, _ := VerifyTokens([]string{tok})
+		require.Equal(t, []string{tok}, valid)
+		clientID := server_structs.SubscriptionClientIDForSubject(subject)
+		assert.NotContains(t, clientID, "/")
+		assert.True(t, AuthorizeSubscription("/private/x", clientID, valid))
+		assert.False(t, AuthorizeSubscription("/private/x", subject, valid), "the raw subject is not the client id")
+	})
+	t.Run("TokenWithoutSubjectNeverMatches", func(t *testing.T) {
+		tok := createTestToken(t, key, issuer, "", nil, "storage.read:/")
+		_, valid, _ := VerifyTokens([]string{tok})
+		require.Equal(t, []string{tok}, valid)
+		assert.False(t, AuthorizeSubscription("/private/x", "", valid))
+		assert.False(t, AuthorizeSubscription("/private/x", server_structs.SubscriptionClientIDForSubject(""), valid))
+	})
 	t.Run("ExtractTokens", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/?authz=Bearer%20"+readDir, nil)
 		assert.Equal(t, []string{readDir}, ExtractTokens(r))
@@ -116,4 +151,5 @@ func TestNotifyAuthorizationUninitialized(t *testing.T) {
 	assert.Empty(t, user)
 	assert.Empty(t, valid)
 	assert.False(t, AuthorizeRead("/public/x", nil))
+	assert.False(t, AuthorizeSubscription("/private/x", "alice", []string{"x"}))
 }
