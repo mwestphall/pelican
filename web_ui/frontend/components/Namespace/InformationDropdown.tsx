@@ -1,15 +1,15 @@
-import { Box, Tooltip, Collapse, Grid, Typography } from '@mui/material';
+import { Box } from '@mui/material';
 import React from 'react';
 import {
   Dropdown,
   InformationSpan,
   NamespaceAdminMetadata,
 } from '@/components';
+import { getStatusDisplayName } from '@/components/Namespace';
 
 interface InformationDropdownProps {
   adminMetadata: NamespaceAdminMetadata;
   transition: boolean;
-  parentRef?: React.RefObject<HTMLDivElement>;
 }
 
 const InformationDropdown = ({
@@ -30,7 +30,7 @@ const InformationDropdown = ({
       name: 'Security Contact User ID',
       value: adminMetadata.security_contact_user_id,
     },
-    { name: 'Status', value: adminMetadata.status },
+    { name: 'Status', value: getStatusDisplayName(adminMetadata.status) },
     { name: 'Approver ID', value: adminMetadata.approver_id.toString() },
     { name: 'Approved At', value: approvedAt },
     {

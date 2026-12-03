@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -21,6 +21,7 @@ package web_ui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +33,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/common/route"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -46,6 +46,7 @@ import (
 )
 
 func TestPrometheusUnprotected(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
@@ -63,21 +64,22 @@ func TestPrometheusUnprotected(t *testing.T) {
 
 	// Create temp dir for the origin key file
 	tDir := t.TempDir()
-	kfile := filepath.Join(tDir, "testKey")
+	kDir := filepath.Join(tDir, "testKeyDir")
 	//Setup a private key
-	viper.Set("IssuerKey", kfile)
-	viper.Set("ConfigDir", t.TempDir())
-	config.InitConfig()
+	require.NoError(t, param.IssuerKeysDirectory.Set(kDir))
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+
+	test_utils.MockFederationRoot(t, nil, nil)
 	err := config.InitServer(ctx, server_structs.OriginType)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
 	c, r := gin.CreateTestContext(w)
 
-	viper.Set("Monitoring.PromQLAuthorization", false)
+	require.NoError(t, param.Monitoring_PromQLAuthorization.Set(false))
 
 	// Set ExternalWebUrl so that IssuerCheck can pass
-	viper.Set("Server.ExternalWebUrl", "https://test-origin.org:8444")
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://test-origin.org:8444"))
 
 	c.Request = &http.Request{
 		URL: &url.URL{},
@@ -99,6 +101,7 @@ func TestPrometheusUnprotected(t *testing.T) {
 // Test the Prometheus query engine endpoint auth check with an server issuer token
 // set in cookie
 func TestPrometheusProtectionCookieAuth(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
@@ -109,27 +112,28 @@ func TestPrometheusProtectionCookieAuth(t *testing.T) {
 
 	// Create temp dir for the origin key file
 	tDir := t.TempDir()
-	kfile := filepath.Join(tDir, "testKey")
-	//Setup a private key
-	viper.Set("IssuerKey", kfile)
-	viper.Set("ConfigDir", t.TempDir())
-	config.InitConfig()
+	kDir := filepath.Join(tDir, "testKeyDir")
+	// Setup a private key directory
+	require.NoError(t, param.IssuerKeysDirectory.Set(kDir))
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+
+	test_utils.MockFederationRoot(t, nil, nil)
 	err := config.InitServer(ctx, server_structs.OriginType)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
 	c, r := gin.CreateTestContext(w)
 
-	viper.Set("Monitoring.PromQLAuthorization", true)
+	require.NoError(t, param.Monitoring_PromQLAuthorization.Set(true))
 
 	// Set ExternalWebUrl so that IssuerCheck can pass
-	viper.Set("Server.ExternalWebUrl", "https://test-origin.org:8444")
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://test-origin.org:8444"))
 
 	c.Request = &http.Request{
 		URL: &url.URL{},
 	}
 
-	issuerUrl := param.Server_ExternalWebUrl.GetString()
+	issuerUrl := config.GetLocalIssuerUrl()
 	promTokenCfg := token.NewWLCGToken()
 
 	promTokenCfg.Lifetime = 10 * time.Minute
@@ -158,22 +162,23 @@ func TestPrometheusProtectionCookieAuth(t *testing.T) {
 // to access the prometheus metrics. It then attempts to access the metrics with a token with an invalid scope.
 // It attempts to do so again with a token signed by a bad key. Both these are expected to fail.
 func TestPrometheusProtectionOriginHeaderScope(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
 
 	server_utils.ResetTestState()
-	viper.Set("Server.ExternalWebUrl", "https://test-origin.org:8444")
-	viper.Set("Monitoring.PromQLAuthorization", true)
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://test-origin.org:8444"))
+	require.NoError(t, param.Monitoring_PromQLAuthorization.Set(true))
 
 	av1 := route.New().WithPrefix("/api/v1.0/prometheus")
 
 	// Create temp dir for the origin key file
 	tDir := t.TempDir()
-	kfile := filepath.Join(tDir, "testKey")
+	keysDir := filepath.Join(tDir, "testKeys")
 
 	//Setup a private key and a token
-	viper.Set("IssuerKey", kfile)
+	require.NoError(t, param.IssuerKeysDirectory.Set(keysDir))
 
 	// Setting the ConfigDir to t.TempDir() causes issues with this test on Windows because
 	// the process tries to clean up the directory before the test is done with it.
@@ -182,12 +187,13 @@ func TestPrometheusProtectionOriginHeaderScope(t *testing.T) {
 	t.Cleanup(func() {
 		os.RemoveAll(configDir)
 	})
-	viper.Set("ConfigDir", configDir)
-	config.InitConfig()
+	require.NoError(t, param.ConfigBase.Set(configDir))
+
+	test_utils.MockFederationRoot(t, nil, nil)
 	err = config.InitServer(ctx, server_structs.OriginType)
 	require.NoError(t, err)
 
-	issuerUrl := param.Server_ExternalWebUrl.GetString()
+	issuerUrl := config.GetLocalIssuerUrl()
 
 	// Shared function to create a token
 	createToken := func(scope, aud string) string {
@@ -237,15 +243,16 @@ func TestPrometheusProtectionOriginHeaderScope(t *testing.T) {
 		}
 
 		// Create a new private key by re-initializing config to point at a new temp dir
-		k2file := filepath.Join(tDir, "testKey2")
-		viper.Set("IssuerKey", k2file)
+		k2dir := filepath.Join(tDir, "whatever", "testDir2")
+		require.NoError(t, param.IssuerKeysDirectory.Set(k2dir))
 		err = config.InitServer(ctx, server_structs.OriginType)
 		require.NoError(t, err)
 
 		token := createToken("monitoring.query", issuerUrl)
 
 		// Re-init the config again, this time pointing at the original key
-		viper.Set("IssuerKey", kfile)
+		config.ResetIssuerPrivateKeys()
+		require.NoError(t, param.IssuerKeysDirectory.Set(keysDir))
 		err = config.InitServer(ctx, server_structs.OriginType)
 		require.NoError(t, err)
 
@@ -282,5 +289,178 @@ func TestPrometheusProtectionOriginHeaderScope(t *testing.T) {
 		r.ServeHTTP(w, c.Request)
 
 		assert.Equal(t, 403, w.Result().StatusCode, "Expected status code of 403 due to bad token scope")
+	})
+}
+
+// TestPrometheusRulesEndpoint tests that the Prometheus /rules endpoint returns empty results
+// without panicking when using the stub implementation.
+func TestPrometheusRulesEndpoint(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
+	defer func() { require.NoError(t, egrp.Wait()) }()
+	defer cancel()
+
+	server_utils.ResetTestState()
+
+	// Create a mock Prometheus API v1 router with stub implementations
+	av1 := route.New().WithPrefix("/api/v1.0/prometheus/api/v1")
+
+	// Register handlers that use the stub implementations
+	stubRules := stubRulesRetriever{}
+	av1.Get("/rules", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		// Simulate what Prometheus API would do with the stub
+		ruleGroups := stubRules.RuleGroups()
+		response := map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"groups": ruleGroups,
+			},
+		}
+		err := json.NewEncoder(w).Encode(response)
+		require.NoError(t, err)
+	})
+
+	// Create temp dir for the origin key file
+	tDir := t.TempDir()
+	kDir := filepath.Join(tDir, "testKeyDir")
+	require.NoError(t, param.IssuerKeysDirectory.Set(kDir))
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+
+	test_utils.MockFederationRoot(t, nil, nil)
+	err := config.InitServer(ctx, server_structs.OriginType)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, r := gin.CreateTestContext(w)
+
+	require.NoError(t, param.Monitoring_PromQLAuthorization.Set(false))
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://test-origin.org:8444"))
+
+	c.Request = &http.Request{
+		URL: &url.URL{},
+	}
+
+	// Set the request to run through the promQueryEngineAuthHandler function
+	r.GET("/api/v1.0/prometheus/api/v1/*any", promQueryEngineAuthHandler(av1))
+	c.Request, _ = http.NewRequest(http.MethodGet, "/api/v1.0/prometheus/api/v1/rules", nil)
+	r.ServeHTTP(w, c.Request)
+
+	assert.Equal(t, 200, w.Result().StatusCode, "Expected status code 200 for /rules endpoint")
+	resultBytes, err := io.ReadAll(w.Result().Body)
+	require.NoError(t, err, "Error reading the response body")
+
+	assert.NotEmpty(t, string(resultBytes), "Response should not be empty")
+	assert.Contains(t, string(resultBytes), "success", "Response should contain success status")
+	assert.Contains(t, string(resultBytes), "groups", "Response should contain groups field")
+	assert.Contains(t, string(resultBytes), "[]", "Response should contain empty array")
+}
+
+// TestPrometheusAlertsEndpoint tests that the Prometheus /alerts endpoint returns empty results
+// without panicking when using the stub implementation.
+func TestPrometheusAlertsEndpoint(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
+	defer func() { require.NoError(t, egrp.Wait()) }()
+	defer cancel()
+
+	server_utils.ResetTestState()
+
+	// Create a mock Prometheus API v1 router with stub implementations
+	av1 := route.New().WithPrefix("/api/v1.0/prometheus/api/v1")
+
+	// Register handler that uses the stub implementation
+	stubAlertmgr := stubAlertmanagerRetriever{}
+	av1.Get("/alertmanagers", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		// Simulate what Prometheus API would do with the stub
+		activeAlertmanagers := stubAlertmgr.Alertmanagers()
+		droppedAlertmanagers := stubAlertmgr.DroppedAlertmanagers()
+		response := map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"activeAlertmanagers":  activeAlertmanagers,
+				"droppedAlertmanagers": droppedAlertmanagers,
+			},
+		}
+		err := json.NewEncoder(w).Encode(response)
+		require.NoError(t, err)
+	})
+
+	// Test the alerts endpoint as well
+	stubRules := stubRulesRetriever{}
+	av1.Get("/alerts", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		// Simulate what Prometheus API would do with the stub
+		alertingRules := stubRules.AlertingRules()
+		response := map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"alerts": alertingRules,
+			},
+		}
+		err := json.NewEncoder(w).Encode(response)
+		require.NoError(t, err)
+	})
+
+	// Create temp dir for the origin key file
+	tDir := t.TempDir()
+	kDir := filepath.Join(tDir, "testKeyDir")
+	require.NoError(t, param.IssuerKeysDirectory.Set(kDir))
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+
+	test_utils.MockFederationRoot(t, nil, nil)
+	err := config.InitServer(ctx, server_structs.OriginType)
+	require.NoError(t, err)
+
+	require.NoError(t, param.Monitoring_PromQLAuthorization.Set(false))
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://test-origin.org:8444"))
+
+	t.Run("alertmanagers-endpoint", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, r := gin.CreateTestContext(w)
+
+		c.Request = &http.Request{
+			URL: &url.URL{},
+		}
+
+		r.GET("/api/v1.0/prometheus/api/v1/*any", promQueryEngineAuthHandler(av1))
+		c.Request, _ = http.NewRequest(http.MethodGet, "/api/v1.0/prometheus/api/v1/alertmanagers", nil)
+		r.ServeHTTP(w, c.Request)
+
+		assert.Equal(t, 200, w.Result().StatusCode, "Expected status code 200 for /alertmanagers endpoint")
+		resultBytes, err := io.ReadAll(w.Result().Body)
+		require.NoError(t, err, "Error reading the response body")
+
+		assert.NotEmpty(t, string(resultBytes), "Response should not be empty")
+		assert.Contains(t, string(resultBytes), "success", "Response should contain success status")
+		assert.Contains(t, string(resultBytes), "activeAlertmanagers", "Response should contain activeAlertmanagers field")
+		assert.Contains(t, string(resultBytes), "droppedAlertmanagers", "Response should contain droppedAlertmanagers field")
+		assert.Contains(t, string(resultBytes), "[]", "Response should contain empty arrays")
+	})
+
+	t.Run("alerts-endpoint", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, r := gin.CreateTestContext(w)
+
+		c.Request = &http.Request{
+			URL: &url.URL{},
+		}
+
+		r.GET("/api/v1.0/prometheus/api/v1/*any", promQueryEngineAuthHandler(av1))
+		c.Request, _ = http.NewRequest(http.MethodGet, "/api/v1.0/prometheus/api/v1/alerts", nil)
+		r.ServeHTTP(w, c.Request)
+
+		assert.Equal(t, 200, w.Result().StatusCode, "Expected status code 200 for /alerts endpoint")
+		resultBytes, err := io.ReadAll(w.Result().Body)
+		require.NoError(t, err, "Error reading the response body")
+
+		assert.NotEmpty(t, string(resultBytes), "Response should not be empty")
+		assert.Contains(t, string(resultBytes), "success", "Response should contain success status")
+		assert.Contains(t, string(resultBytes), "alerts", "Response should contain alerts field")
+		assert.Contains(t, string(resultBytes), "[]", "Response should contain empty array")
 	})
 }

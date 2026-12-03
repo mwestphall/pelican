@@ -33,6 +33,8 @@ import (
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pelicanplatform/pelican/error_codes"
 )
 
 // Spin up a discovery server for testing purposes
@@ -231,6 +233,74 @@ func TestDiscoverFederation(t *testing.T) {
 		assert.Error(t, err)
 		assert.True(t, errors.Is(err, context.Canceled))
 	})
+
+	t.Run("Test5xxStatusCodesRetryable", func(t *testing.T) {
+		// Test that 5xx status codes are wrapped as retryable TransferError
+		testCases := []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout}
+		for _, statusCode := range testCases {
+			t.Run(http.StatusText(statusCode), func(t *testing.T) {
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(statusCode)
+					_, _ = w.Write([]byte("Server error"))
+				}))
+				defer server.Close()
+				discUrl, err := url.Parse(server.URL)
+				require.NoError(t, err)
+
+				tr := &http.Transport{
+					TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				}
+				client := &http.Client{Transport: tr}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				_, err = DiscoverFederation(ctx, client, "test-ua", discUrl)
+				require.Error(t, err)
+
+				// Verify it's wrapped with TransferError (retryable)
+				var pe *error_codes.PelicanError
+				require.True(t, errors.As(err, &pe), "Error should be wrapped in PelicanError")
+				assert.Equal(t, "Transfer", pe.ErrorType(), "5xx errors should be TransferError")
+				assert.True(t, pe.IsRetryable(), "5xx errors should be retryable")
+				assert.Contains(t, err.Error(), "Federation metadata discovery failed with HTTP status")
+			})
+		}
+	})
+
+	t.Run("Test4xxStatusCodesNotRetryable", func(t *testing.T) {
+		// Test that 4xx status codes are wrapped as non-retryable SpecificationError
+		testCases := []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed}
+		for _, statusCode := range testCases {
+			t.Run(http.StatusText(statusCode), func(t *testing.T) {
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(statusCode)
+					_, _ = w.Write([]byte("Client error"))
+				}))
+				defer server.Close()
+				discUrl, err := url.Parse(server.URL)
+				require.NoError(t, err)
+
+				tr := &http.Transport{
+					TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				}
+				client := &http.Client{Transport: tr}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				_, err = DiscoverFederation(ctx, client, "test-ua", discUrl)
+				require.Error(t, err)
+
+				// Verify it's wrapped with SpecificationError (non-retryable)
+				var pe *error_codes.PelicanError
+				require.True(t, errors.As(err, &pe), "Error should be wrapped in PelicanError")
+				assert.Equal(t, "Specification", pe.ErrorType(), "4xx errors should be SpecificationError")
+				assert.False(t, pe.IsRetryable(), "4xx errors should not be retryable (likely typo in URL)")
+				assert.Contains(t, err.Error(), "Federation metadata discovery failed with HTTP status")
+			})
+		}
+	})
 }
 
 // Custom round tripper to simulate a network error in startMetadataQuery test
@@ -318,5 +388,30 @@ func TestStartMetadataQuery(t *testing.T) {
 		_, err = startMetadataQuery(ctx, client, "test-ua", discUrl)
 		assert.Error(t, err)
 		assert.True(t, errors.Is(err, NewMetadataError(err, "Error occurred when querying for metadata")))
+	})
+
+	t.Run("ConnectionResetError", func(t *testing.T) {
+		// Create a custom RoundTripper that simulates a connection reset error
+		client := &http.Client{
+			Transport: &http.Transport{
+				Dial: func(network, addr string) (net.Conn, error) {
+					return nil, errors.New("read tcp 10.244.239.169:48896->104.21.71.171:443: read: connection reset by peer")
+				},
+			},
+		}
+
+		discUrl, err := url.Parse("https://example.com")
+		require.NoError(t, err)
+
+		ctx := context.Background()
+		_, err = startMetadataQuery(ctx, client, "test-ua", discUrl)
+		assert.Error(t, err)
+
+		// Verify it's wrapped with Contact.ConnectionReset PelicanError
+		var pe *error_codes.PelicanError
+		require.True(t, errors.As(err, &pe), "Error should be wrapped in PelicanError")
+		assert.Equal(t, 3005, pe.Code(), "Should be Contact.ConnectionReset error code")
+		assert.Equal(t, "Contact.ConnectionReset", pe.ErrorType(), "Should be Contact.ConnectionReset error type")
+		assert.True(t, pe.IsRetryable(), "Connection reset should be retryable")
 	})
 }

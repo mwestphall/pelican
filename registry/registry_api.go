@@ -16,14 +16,14 @@ import (
 
 func getCountofFederationNamespacesByStatus(status server_structs.RegistrationStatus) (int, error) {
 	// filter by approved, denied, pending
-	filterNs := server_structs.Namespace{
+	filterNs := server_structs.Registration{
 		AdminMetadata: server_structs.AdminMetadata{
 			Status: status,
 		},
 	}
 
 	// prefixForNamespace allows us to get all namespaces that are not prefixed by /origins/ or /caches/
-	namespaces, err := getNamespacesByFilter(filterNs, prefixForNamespace, false)
+	namespaces, err := getRegistrationsByFilter(filterNs, prefixForNamespace, false)
 	if err != nil {
 		return 0, err
 	}
@@ -54,6 +54,33 @@ func updateOSDFInstitutionCountMetric() error {
 
 	metrics.PelicanOSDFInstitutions.Set(float64(institutionCount))
 	return nil
+}
+
+// LaunchInactiveRegistrationCleanup starts a goroutine that periodically finds servers whose
+// last_seen (updated on metadata polling) is older than Registry.InactiveRegistrationTimeout,
+// deletes all registrations linked to those servers via services, then deletes the server rows.
+func LaunchInactiveRegistrationCleanup(ctx context.Context, egrp *errgroup.Group) {
+	egrp.Go(func() error {
+		ticker := time.NewTicker(param.Registry_InactiveRegistrationCleanupInterval.GetDuration())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				timeout := param.Registry_InactiveRegistrationTimeout.GetDuration()
+				cutoff := time.Now().UTC().Add(-timeout)
+				nRegs, nServers, err := deleteStaleServerRegistrations(cutoff)
+				if err != nil {
+					log.Warningf("Failed to clean up stale server registrations: %v", err)
+					continue
+				}
+				if nRegs > 0 || nServers > 0 {
+					log.Infof("Inactive registration cleanup: removed %d pending registration(s) across %d server(s) that had no activity for more than %s", nRegs, nServers, timeout)
+				}
+			}
+		}
+	})
 }
 
 func LaunchRegistryMetrics(ctx context.Context, egrp *errgroup.Group) {
@@ -94,6 +121,13 @@ func LaunchRegistryMetrics(ctx context.Context, egrp *errgroup.Group) {
 					continue
 				}
 				metrics.PelicanRegistryFederationNamespaces.WithLabelValues(server_structs.RegPending.LowerString()).Set(float64(numPending))
+
+				numIncomplete, err := getCountofFederationNamespacesByStatus(server_structs.RegIncomplete)
+				if err != nil {
+					log.Warningln("Failed to update namespace metric for incomplete namespaces.", err.Error())
+					continue
+				}
+				metrics.PelicanRegistryFederationNamespaces.WithLabelValues(server_structs.RegIncomplete.LowerString()).Set(float64(numIncomplete))
 			}
 		}
 	})

@@ -1,7 +1,4 @@
-import React from 'react';
-import { secureFetch } from '@/helpers/login';
-import { Alert, RegistryNamespace } from '@/index';
-import { getErrorMessage } from '@/helpers/util';
+import { RegistryNamespace } from '@/index';
 
 export const populateKey = (o: any, key: string[], value: any) => {
   let i = 0;
@@ -32,10 +29,12 @@ export const calculateKeys = (key: string) => {
  * @param key List of keys to traverse
  */
 export const getValue = (
-  o: Record<string, any> | undefined,
+  o: Record<string, any> | null | undefined,
   key: string[]
 ): any => {
-  if (o === undefined) {
+  // Intermediate objects can come back null from the API (e.g. custom_fields
+  // on a registration stored before any were filled in), not just undefined
+  if (o === undefined || o === null) {
     return undefined;
   }
 

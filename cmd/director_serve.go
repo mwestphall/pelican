@@ -1,6 +1,8 @@
+//go:build server
+
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -22,17 +24,13 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/pelicanplatform/pelican/launchers"
-	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
 
 func serveDirector(cmd *cobra.Command, args []string) error {
 	modules := server_structs.DirectorType
-	if param.Origin_EnableBroker.GetBool() {
-		modules.Set(server_structs.BrokerType)
-	}
 
-	_, cancel, err := launchers.LaunchModules(cmd.Context(), server_structs.DirectorType)
+	_, cancel, err := launchers.LaunchModules(cmd.Context(), modules)
 	if err != nil {
 		cancel()
 	}

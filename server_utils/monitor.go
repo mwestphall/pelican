@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -28,6 +28,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -51,17 +52,22 @@ func notifyNewDirectorResponse(ctx context.Context, nChan chan bool) {
 	}
 }
 
+func directorTestEnabled() bool {
+	return (config.IsServerEnabled(server_structs.OriginType) && param.Origin_DirectorTest.GetBool()) ||
+		(config.IsServerEnabled(server_structs.CacheType) && param.Cache_DirectorTest.GetBool())
+}
+
 // Launch a go routine in errorgroup to report timeout if director-based health test
 // response was not sent within the defined time limit
 func LaunchPeriodicDirectorTimeout(ctx context.Context, egrp *errgroup.Group, nChan chan bool) {
-	if !param.Origin_DirectorTest.GetBool() {
-		metrics.SetComponentHealthStatus(metrics.OriginCache_Director, metrics.StatusOK, "Origin.DirectorTest is set to false. No director tests expected.")
+	if !directorTestEnabled() {
+		metrics.SetComponentHealthStatus(metrics.OriginCache_Director, metrics.StatusOK, "Director tests are disabled. No director tests expected.")
 		return
 	}
 	directorTimeoutTicker := time.NewTicker(directorTimeoutDuration)
-	defer directorTimeoutTicker.Stop()
 
 	egrp.Go(func() error {
+		defer directorTimeoutTicker.Stop()
 		for {
 			select {
 			case <-directorTimeoutTicker.C:
@@ -89,23 +95,25 @@ func LaunchPeriodicDirectorTimeout(ctx context.Context, egrp *errgroup.Group, nC
 // origins for testing. It sends a request reporting the status of the test result to this endpoint,
 // and we will update origin internal health status metric by what director returns.
 func HandleDirectorTestResponse(ctx *gin.Context, nChan chan bool) {
+
+	if !directorTestEnabled() {
+		ctx.JSON(http.StatusNotImplemented, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Director tests are disabled; test results will be ignored.",
+		})
+		return
+	}
+
 	status, ok, err := token.Verify(ctx, token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
 		Issuers: []token.TokenIssuer{token.FederationIssuer},
 		Scopes:  []token_scopes.TokenScope{token_scopes.Pelican_DirectorTestReport},
 	})
 	if !ok || err != nil {
+		log.Warningf("Failed to verify director test report token from %s: %v", ctx.ClientIP(), err)
 		ctx.JSON(status, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprint("Failed to verify the token: ", err),
-		})
-		return
-	}
-
-	if !param.Origin_DirectorTest.GetBool() {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Origin has Origin.DirectorTest set to false. Reject the test result.",
 		})
 		return
 	}

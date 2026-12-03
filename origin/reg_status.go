@@ -35,6 +35,8 @@ import (
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/token"
+	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
 type (
@@ -65,17 +67,50 @@ var registrationsStatus = ttlcache.New(
 	ttlcache.WithDisableTouchOnHit[string, RegistrationStatus](),
 )
 
-var RegistryNotImplErr = errors.New("the running version of the registry didn't implmenet this function")
+var RegistryNotImplErr = errors.New("the running version of the registry didn't implement this function")
 
 const (
 	RegStatusNotSupported regStatusEnum = "Not Supported"      // Registry does not support this function
 	RegCompleted          regStatusEnum = "Completed"          // Registration is completed
 	RegIncomplete         regStatusEnum = "Incomplete"         // Registered, but registration is incomplete
 	RegError              regStatusEnum = "Registration Error" // Failed to register
+	// RegStandalone means the origin runs with Origin.EnableStandaloneMode and
+	// deliberately has no registry to register at. The web UI treats this as
+	// "registration is not part of this deployment" rather than as a failure.
+	RegStandalone regStatusEnum = "Standalone"
+
+	standaloneStatusDescription = "This origin runs in standalone mode and is not registered with any federation registry."
 )
 
 func SetNamespacesStatus(key string, val RegistrationStatus, ttl time.Duration) {
 	registrationsStatus.Set(key, val, ttl)
+}
+
+// RegEditTokenLifetime is the lifetime of the registration edit tokens
+// minted by MintRegistrationEditToken.
+const RegEditTokenLifetime = 15 * time.Minute
+
+// MintRegistrationEditToken creates a short-lived (RegEditTokenLifetime)
+// token, signed with this server's issuer key, that authorizes editing this
+// server's registration(s) at the registry. The registry verifies the token
+// against the public key stored with the registration, so it only works for
+// registrations created with this server's keypair.
+func MintRegistrationEditToken(ctx context.Context) (string, error) {
+	issuerUrl, err := config.GetServerIssuerURL()
+	if err != nil {
+		return "", errors.Wrap(err, "failed to get server issuer URL")
+	}
+	fed, err := config.GetFederation(ctx)
+	if err != nil {
+		return "", errors.Wrap(err, "failed to get federation information")
+	}
+	tc := token.NewWLCGToken()
+	tc.Issuer = issuerUrl
+	tc.Lifetime = RegEditTokenLifetime
+	tc.Subject = issuerUrl
+	tc.AddScopes(token_scopes.Registry_EditRegistration)
+	tc.AddAudiences(fed.RegistryEndpoint)
+	return tc.CreateToken()
 }
 
 // Fetch the registration status for an array of namespace prefixes
@@ -161,6 +196,18 @@ func wrapExportsByStatus(exports []server_utils.OriginExport) ([]exportWithStatu
 	wrappedExports := []exportWithStatus{}
 	fetchQ := []server_utils.OriginExport{}
 	prefixQ := []string{}
+
+	// A standalone origin has no registry to ask, and nothing to complete.
+	if config.IsStandaloneOrigin() {
+		for _, export := range exports {
+			wrappedExports = append(wrappedExports, exportWithStatus{
+				Status:            RegStandalone,
+				StatusDescription: standaloneStatusDescription,
+				OriginExport:      export,
+			})
+		}
+		return wrappedExports, nil
+	}
 
 	for _, export := range exports {
 		if registrationsStatus.Has(export.FederationPrefix) {

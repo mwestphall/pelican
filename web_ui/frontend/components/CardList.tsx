@@ -1,43 +1,39 @@
-import React, {
-  ComponentType,
-  FunctionComponent,
-  useMemo,
-  useState,
-  JSX,
-  useEffect,
-} from 'react';
-import {
-  Box,
-  Pagination,
-  Skeleton,
-  TextField,
-  Typography,
-} from '@mui/material';
+'use client';
+
+import React, { ComponentType, useEffect, useMemo, useState } from 'react';
+import { Box, Pagination, Typography } from '@mui/material';
 
 interface CardListProps<T> {
   data?: Partial<T>[];
   Card: ComponentType<any>;
   cardProps?: Partial<T>;
+  pageSize?: number;
+  keyGetter: (o: T) => string;
 }
 
-export function CardList<T>({ data, Card, cardProps }: CardListProps<T>) {
-  const PAGE_SIZE = 5;
+export function CardList<T>({
+  data,
+  Card,
+  cardProps,
+  keyGetter,
+  pageSize = 10,
+}: CardListProps<T>) {
   const [page, setPage] = useState<number>(1);
 
   // Minus the page if the data length changes
   useEffect(() => {
-    if (data?.length && page > Math.ceil(data.length / PAGE_SIZE)) {
-      setPage(Math.max(1, Math.ceil(data.length / PAGE_SIZE)));
+    if (data?.length && page > Math.ceil(data.length / pageSize)) {
+      setPage(Math.max(1, Math.ceil(data.length / pageSize)));
     }
-  }, [data?.length]);
+  }, [data?.length, page, pageSize]);
 
   const count = useMemo(() => {
-    return Math.ceil((data?.length || 0) / PAGE_SIZE);
-  }, [data]);
+    return Math.ceil((data?.length || 0) / pageSize);
+  }, [data, pageSize]);
 
   const slicedObjects = useMemo(() => {
-    return (data || []).slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  }, [data, page]);
+    return (data || []).slice((page - 1) * pageSize, page * pageSize);
+  }, [data, page, pageSize]);
 
   return (
     <>
@@ -49,7 +45,7 @@ export function CardList<T>({ data, Card, cardProps }: CardListProps<T>) {
           } as T;
 
           return (
-            <Box pb={1} key={JSON.stringify(props)}>
+            <Box pb={1} key={keyGetter(props)}>
               <Card {...props} />
             </Box>
           );

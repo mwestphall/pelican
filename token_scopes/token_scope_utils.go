@@ -62,9 +62,21 @@ func (rc ResourceScope) String() string {
 }
 
 func (rc ResourceScope) Contains(other ResourceScope) bool {
-	if rc.Authorization != other.Authorization {
+	// Check if authorizations match exactly
+	authMatches := rc.Authorization == other.Authorization
+
+	// If not an exact match, check for scope hierarchy implications
+	// Per WLCG token profile: storage.modify implies storage.create
+	if !authMatches {
+		if rc.Authorization == Wlcg_Storage_Modify && other.Authorization == Wlcg_Storage_Create {
+			authMatches = true
+		}
+	}
+
+	if !authMatches {
 		return false
 	}
+
 	if strings.HasPrefix(other.Resource, rc.Resource) {
 		if len(rc.Resource) == 1 {
 			return true
@@ -90,29 +102,36 @@ func GetScopeString[Scopes ~[]Sc, Sc Scope](scopes Scopes) (scopeString string) 
 	return
 }
 
+// ParseResourceScopes converts a slice of scope strings (e.g.
+// "storage.read:/foo") into ResourceScope values.  Scopes without a
+// ":" separator are treated as having a resource of "/".
+func ParseResourceScopes(scopes []string) []ResourceScope {
+	result := make([]ResourceScope, 0, len(scopes))
+	for _, s := range scopes {
+		if s == "" {
+			continue
+		}
+		parts := strings.SplitN(s, ":", 2)
+		if len(parts) == 2 {
+			result = append(result, NewResourceScope(TokenScope(parts[0]), parts[1]))
+		} else {
+			result = append(result, NewResourceScope(TokenScope(parts[0]), "/"))
+		}
+	}
+	return result
+}
+
 // Get a list of resource-style scopes from the token
-func ParseResourceScopeString(tok jwt.Token) (scopes []ResourceScope) {
-	scopes = make([]ResourceScope, 0)
+func ParseResourceScopeString(tok jwt.Token) []ResourceScope {
 	scopeAny, ok := tok.Get("scope")
 	if !ok {
-		return
+		return []ResourceScope{}
 	}
 	scopeString, ok := scopeAny.(string)
 	if !ok {
-		return
+		return []ResourceScope{}
 	}
-	for _, scope := range strings.Split(scopeString, " ") {
-		if scope == "" {
-			continue
-		}
-		info := strings.SplitN(scope, ":", 2)
-		if len(info) == 1 {
-			scopes = append(scopes, NewResourceScope(TokenScope(info[0]), "/"))
-		} else {
-			scopes = append(scopes, NewResourceScope(TokenScope(info[0]), info[1]))
-		}
-	}
-	return
+	return ParseResourceScopes(strings.Split(scopeString, " "))
 }
 
 // Return if expectedScopes contains the tokenScope and it's case-insensitive.
@@ -141,6 +160,31 @@ func ScopeContains(tokenScopes []string, expectedScopes []TokenScope, all bool) 
 		}
 		return true
 	}
+}
+
+// CheckCollectionScope verifies if a token scope string matches a collection scope.
+// It handles both exact matches ("collection.read") and scopes with collection IDs
+// ("collection.read:test_collection") for collection scopes only.
+func CheckCollectionScope(tokenScopeStr string, expectedScope TokenScope) bool {
+	expectedScopeStr := expectedScope.String()
+	tokenScopeLower := strings.ToLower(tokenScopeStr)
+	expectedScopeLower := strings.ToLower(expectedScopeStr)
+
+	// Exact match (case-insensitive)
+	if tokenScopeLower == expectedScopeLower {
+		return true
+	}
+
+	// For collection scopes, check if token scope starts with expected scope + ":"
+	// This handles cases like "collection.read:test_collection" matching "collection.read"
+	if strings.HasPrefix(tokenScopeLower, expectedScopeLower+":") {
+		// Verify it's actually a collection scope (starts with "collection.")
+		if strings.HasPrefix(expectedScopeLower, "collection.") {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Creates a validator that checks if a token's scope matches the expectedScopes.

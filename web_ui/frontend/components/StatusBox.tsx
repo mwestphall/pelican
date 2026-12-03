@@ -18,10 +18,9 @@
 
 'use client';
 
-import { Box, Grid, Skeleton, Typography } from '@mui/material';
+import { alpha, Box, Skeleton, Typography, useTheme } from '@mui/material';
 import React, { useEffect, useState } from 'react';
 import { DateTime } from 'luxon';
-import { alpha, useTheme } from '@mui/material';
 import { getErrorMessage } from '@/helpers/util';
 
 interface StatusDisplayProps {
@@ -53,6 +52,9 @@ function StatusDisplay({ component, status, message }: StatusDisplayProps) {
   switch (component) {
     case 'xrootd':
       component = 'XRootD';
+      break;
+    case 'xrootd-liveness':
+      component = 'XRootD Liveness';
       break;
     case 'web-ui':
       component = 'Web UI';

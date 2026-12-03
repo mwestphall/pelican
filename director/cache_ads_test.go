@@ -21,220 +21,26 @@ package director
 import (
 	"context"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/metrics"
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
 
-func hasServerAdWithName(serverAds []server_structs.ServerAd, name string) bool {
-	for _, serverAd := range serverAds {
-		if serverAd.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-// Test getAdsForPath to make sure various nuanced cases work. Under the hood
-// this really tests matchesPrefix, but we test this higher level function to
-// avoid having to mess with the cache.
-func TestGetAdsForPath(t *testing.T) {
-	/*
-		FLOW:
-			- Set up a few dummy namespaces, origin, and cache ads
-			- Record the ads
-			- Query for a few paths and make sure the correct ads are returned
-	*/
-	nsAd1 := server_structs.NamespaceAdV2{
-		Caps: server_structs.Capabilities{PublicReads: false},
-		Path: "/chtc",
-		Issuer: []server_structs.TokenIssuer{{
-			IssuerUrl: url.URL{
-				Scheme: "https",
-				Host:   "wisc.edu",
-			},
-		},
-		},
-	}
-
-	nsAd2 := server_structs.NamespaceAdV2{
-		Caps: server_structs.Capabilities{PublicReads: true},
-		Path: "/chtc/PUBLIC",
-		Issuer: []server_structs.TokenIssuer{{
-			IssuerUrl: url.URL{
-				Scheme: "https",
-				Host:   "wisc.edu",
-			},
-		},
-		},
-	}
-
-	nsAd3 := server_structs.NamespaceAdV2{
-		Caps: server_structs.Capabilities{PublicReads: true},
-		Path: "/chtc/PUBLIC2/",
-		Issuer: []server_structs.TokenIssuer{{
-			IssuerUrl: url.URL{
-				Scheme: "https",
-				Host:   "wisc.edu",
-			},
-		},
-		},
-	}
-
-	nsAdTopo1 := server_structs.NamespaceAdV2{
-		Caps:         server_structs.Capabilities{PublicReads: true},
-		Path:         "/chtc",
-		FromTopology: true,
-		Issuer: []server_structs.TokenIssuer{{
-			IssuerUrl: url.URL{
-				Scheme: "https",
-				Host:   "wisc.edu",
-			},
-		},
-		},
-	}
-
-	cacheAd1 := server_structs.ServerAd{
-		Name: "cache1",
-		URL: url.URL{
-			Scheme: "https",
-			Host:   "cache1.wisc.edu",
-		},
-		Type: server_structs.CacheType.String(),
-	}
-
-	cacheAd2 := server_structs.ServerAd{
-		Name: "cache2",
-		URL: url.URL{
-			Scheme: "https",
-			Host:   "cache2.wisc.edu",
-		},
-		Type: server_structs.CacheType.String(),
-	}
-
-	originAd1 := server_structs.ServerAd{
-		Name: "origin1",
-		URL: url.URL{
-			Scheme: "https",
-			Host:   "origin1.wisc.edu",
-		},
-		Type: server_structs.OriginType.String(),
-	}
-
-	originAd2 := server_structs.ServerAd{
-		Name: "origin2",
-		URL: url.URL{
-			Scheme: "https",
-			Host:   "origin2.wisc.edu",
-		},
-		Type: server_structs.OriginType.String(),
-	}
-
-	originAdTopo1 := server_structs.ServerAd{
-		Name: "topology origin 1",
-		URL: url.URL{
-			Scheme: "https",
-			Host:   "topology.wisc.edu",
-		},
-		Type:         server_structs.OriginType.String(),
-		FromTopology: true,
-	}
-
-	o1Slice := []server_structs.NamespaceAdV2{nsAd1}
-	o2Slice := []server_structs.NamespaceAdV2{nsAd2, nsAd3}
-	c1Slice := []server_structs.NamespaceAdV2{nsAd1, nsAd2}
-	topoSlice := []server_structs.NamespaceAdV2{nsAdTopo1}
-	recordAd(context.Background(), originAd2, &o2Slice)
-	recordAd(context.Background(), originAd1, &o1Slice)
-	// Add a server from Topology that serves /chtc namespace
-	recordAd(context.Background(), originAdTopo1, &topoSlice)
-	recordAd(context.Background(), cacheAd1, &c1Slice)
-	recordAd(context.Background(), cacheAd2, &o1Slice)
-
-	// If /chtc is served both from topology and Pelican, the Topology server/namespace should be ignored
-	nsAd, oAds, cAds := getAdsForPath("/chtc")
-	assert.Equal(t, "/chtc", nsAd.Path)
-	// Make sure it's not from Topology
-	assert.False(t, nsAd.FromTopology)
-	assert.False(t, nsAd.Caps.PublicReads) // Topology one has public read turned on while Pelican one doesn't
-
-	assert.Equal(t, 1, len(oAds))
-	assert.Equal(t, 2, len(cAds))
-	assert.True(t, hasServerAdWithName(oAds, "origin1"))
-	assert.True(t, hasServerAdWithName(cAds, "cache1"))
-	assert.True(t, hasServerAdWithName(cAds, "cache2"))
-	assert.False(t, oAds[0].FromTopology)
-
-	nsAd, oAds, cAds = getAdsForPath("/chtc/")
-	assert.Equal(t, "/chtc", nsAd.Path)
-	assert.Equal(t, 1, len(oAds))
-	assert.Equal(t, 2, len(cAds))
-	assert.True(t, hasServerAdWithName(oAds, "origin1"))
-	assert.True(t, hasServerAdWithName(cAds, "cache1"))
-	assert.True(t, hasServerAdWithName(cAds, "cache2"))
-
-	nsAd, oAds, cAds = getAdsForPath("/chtc/PUBLI")
-	assert.Equal(t, "/chtc", nsAd.Path)
-	assert.Equal(t, 1, len(oAds))
-	assert.Equal(t, 2, len(cAds))
-	assert.True(t, hasServerAdWithName(oAds, "origin1"))
-	assert.True(t, hasServerAdWithName(cAds, "cache1"))
-	assert.True(t, hasServerAdWithName(cAds, "cache2"))
-
-	nsAd, oAds, cAds = getAdsForPath("/chtc/PUBLIC")
-	assert.Equal(t, "/chtc/PUBLIC", nsAd.Path)
-	assert.Equal(t, 1, len(oAds))
-	assert.Equal(t, 1, len(cAds))
-	assert.True(t, hasServerAdWithName(oAds, "origin2"))
-	assert.True(t, hasServerAdWithName(cAds, "cache1"))
-
-	nsAd, oAds, cAds = getAdsForPath("/chtc/PUBLIC2")
-	// since the stored path is actually /chtc/PUBLIC2/, the extra / is returned
-	assert.Equal(t, "/chtc/PUBLIC2/", nsAd.Path)
-	assert.Equal(t, 1, len(oAds))
-	assert.Equal(t, 0, len(cAds))
-	assert.True(t, hasServerAdWithName(oAds, "origin2"))
-
-	// Finally, let's throw in a test for a path we know shouldn't exist
-	// in the ttlcache
-	nsAd, oAds, cAds = getAdsForPath("/does/not/exist")
-	assert.Equal(t, "", nsAd.Path)
-	assert.Equal(t, 0, len(oAds))
-	assert.Equal(t, 0, len(cAds))
-
-	// Filtered server should not be included
-	filteredServersMutex.Lock()
-	tmp := filteredServers
-	filteredServers = map[string]filterType{"origin1": permFiltered, "cache1": tempFiltered}
-	filteredServersMutex.Unlock()
-	defer func() {
-		filteredServersMutex.Lock()
-		filteredServers = tmp
-		filteredServersMutex.Unlock()
-	}()
-
-	// /chtc has two servers, one is from topology the other is from Pelican
-	nsAd, oAds, cAds = getAdsForPath("/chtc")
-	assert.Equal(t, "/chtc", nsAd.Path)
-	assert.Equal(t, 1, len(cAds))
-	require.Equal(t, 1, len(oAds))
-	assert.True(t, oAds[0].FromTopology)
-	assert.False(t, hasServerAdWithName(oAds, "origin1"))
-	assert.False(t, hasServerAdWithName(cAds, "cache1"))
-	assert.True(t, hasServerAdWithName(cAds, "cache2"))
-}
-
 func TestLaunchTTLCache(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
 	mockPelicanOriginServerAd := server_structs.ServerAd{
-		Name:    "test-origin-server",
 		AuthURL: url.URL{},
 		URL: url.URL{
 			Scheme: "https",
@@ -248,7 +54,9 @@ func TestLaunchTTLCache(t *testing.T) {
 		Latitude:  123.05,
 		Longitude: 456.78,
 	}
-	mockNamespaceAd := server_structs.NamespaceAdV2{
+	mockPelicanOriginServerAd.Initialize("test-origin-server")
+
+	mockNamespaceAd := server_structs.NamespaceAd{
 		Caps:   server_structs.Capabilities{PublicReads: false},
 		Path:   "/foo/bar/",
 		Issuer: []server_structs.TokenIssuer{{IssuerUrl: url.URL{}}},
@@ -276,14 +84,14 @@ func TestLaunchTTLCache(t *testing.T) {
 
 		func() {
 			serverAds.DeleteAll()
+			resetHealthTests()
+
 			serverAds.Set(mockPelicanOriginServerAd.URL.String(), &server_structs.Advertisement{
 				ServerAd:     mockPelicanOriginServerAd,
-				NamespaceAds: []server_structs.NamespaceAdV2{mockNamespaceAd},
+				NamespaceAds: []server_structs.NamespaceAd{mockNamespaceAd},
 			}, ttlcache.DefaultTTL)
 			healthTestUtilsMutex.Lock()
 			defer healthTestUtilsMutex.Unlock()
-			// Clear the map for the new test
-			healthTestUtils = make(map[string]*healthTestUtil)
 			healthTestUtils[mockPelicanOriginServerAd.URL.String()] = &healthTestUtil{
 				Cancel:        cancelFunc,
 				ErrGrp:        errgrp,
@@ -320,7 +128,10 @@ func TestLaunchTTLCache(t *testing.T) {
 }
 
 func TestServerAdsCacheEviction(t *testing.T) {
-	mockServerAd := server_structs.ServerAd{Name: "foo", Type: server_structs.OriginType.String(), URL: url.URL{Host: "mock.server.org"}}
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	mockServerAd := server_structs.ServerAd{Type: server_structs.OriginType.String(), URL: url.URL{Host: "mock.server.org"}}
+	mockServerAd.Initialize("foo")
 
 	t.Run("evict-after-expire-time", func(t *testing.T) {
 		// Start cache eviction
@@ -341,7 +152,7 @@ func TestServerAdsCacheEviction(t *testing.T) {
 
 			serverAds.Set(mockServerAd.URL.String(), &server_structs.Advertisement{
 				ServerAd:     mockServerAd,
-				NamespaceAds: []server_structs.NamespaceAdV2{},
+				NamespaceAds: []server_structs.NamespaceAd{},
 			}, time.Second*2)
 			require.True(t, serverAds.Has(mockServerAd.URL.String()), "Failed to register server Ad")
 		}()
@@ -373,9 +184,21 @@ func TestServerAdsCacheEviction(t *testing.T) {
 }
 
 func TestRecordAd(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	t.Cleanup(func() {
+		// Drain any background goroutines spawned by health/stat utilities to avoid leaks across tests.
+		shutdownHealthTests()
+		shutdownStatUtils()
+	})
+
+	resetHealthTests()
+	shutdownStatUtils()
+
 	serverAds.DeleteAll()
+	go serverAds.Start()
 	t.Cleanup(func() {
 		serverAds.DeleteAll()
+		serverAds.Stop()
 	})
 
 	topologyServerUrl := url.URL{Scheme: "http", Host: "origin.chtc.wisc.edu"} // Topology server URL is always in http
@@ -386,29 +209,32 @@ func TestRecordAd(t *testing.T) {
 			URL:          topologyServerUrl,
 			FromTopology: true,
 		},
-		NamespaceAds: []server_structs.NamespaceAdV2{},
+		NamespaceAds: []server_structs.NamespaceAd{},
 	}
 	mockPelican := &server_structs.Advertisement{
 		ServerAd: server_structs.ServerAd{
 			URL:          pelicanServerUrl,
 			FromTopology: false,
 		},
-		NamespaceAds: []server_structs.NamespaceAdV2{},
+		NamespaceAds: []server_structs.NamespaceAd{},
 	}
 
 	t.Run("topology-server-added-if-no-duplicate", func(t *testing.T) {
+		defer serverAds.DeleteAll()
 		recordAd(context.Background(), mockTopology.ServerAd, &mockTopology.NamespaceAds)
 		assert.Len(t, serverAds.Items(), 1)
 		assert.True(t, serverAds.Has(topologyServerUrl.String()))
 	})
 
 	t.Run("pelican-server-added-if-no-duplicate", func(t *testing.T) {
+		defer serverAds.DeleteAll()
 		recordAd(context.Background(), mockPelican.ServerAd, &mockPelican.NamespaceAds)
 		assert.Len(t, serverAds.Items(), 1)
 		assert.True(t, serverAds.Has(pelicanServerUrl.String()))
 	})
 
 	t.Run("pelican-server-overwrites-topology", func(t *testing.T) {
+		defer serverAds.DeleteAll()
 		recordAd(context.Background(), mockTopology.ServerAd, &mockTopology.NamespaceAds)
 		recordAd(context.Background(), mockPelican.ServerAd, &mockPelican.NamespaceAds)
 
@@ -420,6 +246,7 @@ func TestRecordAd(t *testing.T) {
 	})
 
 	t.Run("topology-server-is-ignored-with-dup-pelican-server", func(t *testing.T) {
+		defer serverAds.DeleteAll()
 		recordAd(context.Background(), mockPelican.ServerAd, &mockPelican.NamespaceAds)
 		recordAd(context.Background(), mockTopology.ServerAd, &mockTopology.NamespaceAds)
 
@@ -433,36 +260,391 @@ func TestRecordAd(t *testing.T) {
 	t.Run("recorded-sad-should-match-health-test-utils-one", func(t *testing.T) {
 		t.Cleanup(func() {
 			server_utils.ResetTestState()
-			healthTestUtilsMutex.Lock()
-			statUtilsMutex.Lock()
-			defer statUtilsMutex.Unlock()
-			defer healthTestUtilsMutex.Unlock()
-			healthTestUtils = make(map[string]*healthTestUtil)
-			statUtils = make(map[string]serverStatUtil)
-
+			resetHealthTests()
+			shutdownStatUtils()
 			serverAds.DeleteAll()
-			geoIPOverrides = nil
+			geoNetOverrides = nil
+			geoOverridesOnce = sync.Once{}
 		})
 		server_utils.ResetTestState()
 		func() {
-			geoIPOverrides = nil
-
-			healthTestUtilsMutex.Lock()
-			statUtilsMutex.Lock()
-			defer statUtilsMutex.Unlock()
-			defer healthTestUtilsMutex.Unlock()
-			healthTestUtils = make(map[string]*healthTestUtil)
-			statUtils = make(map[string]serverStatUtil)
-
+			geoNetOverrides = nil
+			geoOverridesOnce = sync.Once{}
+			resetHealthTests()
+			shutdownStatUtils()
 			serverAds.DeleteAll()
 		}()
 
-		viper.Set("GeoIPOverrides", []map[string]interface{}{{"IP": "192.168.100.100", "Coordinate": map[string]float64{"lat": 43.567, "long": -65.322}}})
+		require.NoError(t, param.GeoIPOverrides.Set([]map[string]interface{}{{"IP": "192.168.100.100", "Coordinate": map[string]float64{"lat": 43.567, "long": -65.322}}}))
 		mockUrl := url.URL{Scheme: "https", Host: "192.168.100.100"}
-		updatedAd := recordAd(context.Background(), server_structs.ServerAd{Name: "TEST_ORIGIN", URL: mockUrl, WebURL: mockUrl, FromTopology: false}, &mockPelican.NamespaceAds)
+		serverAd := server_structs.ServerAd{URL: mockUrl, WebURL: mockUrl, FromTopology: false}
+		serverAd.Initialize("TEST_ORIGIN")
+		updatedAd := recordAd(context.Background(), serverAd, &mockPelican.NamespaceAds)
 		assert.NotEmpty(t, updatedAd.Longitude)
 		assert.NotEmpty(t, updatedAd.Latitude)
 		_, ok := healthTestUtils[mockUrl.String()]
 		assert.True(t, ok)
 	})
+}
+
+func TestGetRawStatusWeight(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	testCases := []struct {
+		name           string
+		status         metrics.HealthStatusEnum
+		expectedWeight float64
+	}{
+		{
+			name:           "StatusOK",
+			status:         metrics.StatusOK,
+			expectedWeight: 1.0,
+		},
+		{
+			name:           "StatusWarning",
+			status:         metrics.StatusWarning,
+			expectedWeight: 0.5,
+		},
+		{
+			name:           "StatusDegraded",
+			status:         metrics.StatusDegraded,
+			expectedWeight: 0.01,
+		},
+		{
+			// Although StatusShuttingDown completely filters the ad,
+			// (rendering any weight irrelevant), test for completeness
+			name:           "StatusShuttingDown",
+			status:         metrics.StatusShuttingDown,
+			expectedWeight: 0.01,
+		},
+		{
+			name:           "StatusCritical",
+			status:         metrics.StatusCritical,
+			expectedWeight: 0.01,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			weight := getRawStatusWeight(tc.status)
+			assert.Equal(t, tc.expectedWeight, weight, "Expected weight for %s should be %f, got %f", tc.status.String(), tc.expectedWeight, weight)
+		})
+	}
+}
+
+func TestPopulateEWMAStatusWeightSequence(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	// Note: Expected weights calculated using this online calculator:
+	// https://calculatorsforhome.com/ewma-estimator/
+	// For mixed-delta tests, calculations must be done pair-wise because
+	// alphas must be adjusted in between each (which the calculator does not do).
+	testCases := []struct {
+		name            string
+		adSequence      []server_structs.ServerAd // sequence of ads to test
+		deltaTs         []time.Duration           // the time delta between these two ads
+		expectedWeights []float64
+	}{
+		{
+			name: "ok-status-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: 0.5},
+				{Status: metrics.StatusOK.String()},
+				{Status: metrics.StatusOK.String()},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * 1,
+				time.Minute * 1,
+			},
+			expectedWeights: []float64{
+				0.59063,
+				0.66484,
+			},
+		},
+		{
+			name: "critical-status-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: 0.5},
+				{Status: metrics.StatusCritical.String()},
+				{Status: metrics.StatusCritical.String()},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * 1,
+				time.Minute * 1,
+			},
+			expectedWeights: []float64{
+				0.41118,
+				0.33846,
+			},
+		},
+		{
+			name: "degraded-status-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: 0.5},
+				{Status: metrics.StatusDegraded.String()},
+				{Status: metrics.StatusDegraded.String()},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * 1,
+				time.Minute * 1,
+			},
+			expectedWeights: []float64{
+				// Same as critical status because of same xt
+				0.41118,
+				0.33846,
+			},
+		},
+		{
+			name: "unknown-status-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: 0.5},
+				{Status: metrics.StatusUnknown.String()},
+				{Status: metrics.StatusUnknown.String()},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * 1,
+				time.Minute * 1,
+			},
+			expectedWeights: []float64{
+				// Same as OK status because of same xt
+				0.59063,
+				0.66484,
+			},
+		},
+		{
+			name: "oscillating-status-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: 0.5},
+				{Status: metrics.StatusOK.String()},
+				{Status: metrics.StatusDegraded.String()},
+				{Status: metrics.StatusOK.String()},
+				{Status: metrics.StatusDegraded.String()},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * 1,
+				time.Minute * 1,
+				time.Minute * 1,
+				time.Minute * 1,
+			},
+			expectedWeights: []float64{
+				0.59063,
+				0.48538,
+				0.57867,
+				0.47559,
+			},
+		},
+		{
+			name: "mixed-deltaTs-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: 0.5},
+				{Status: metrics.StatusOK.String()},
+				{Status: metrics.StatusOK.String()},
+				{Status: metrics.StatusOK.String()},
+			},
+			deltaTs: []time.Duration{
+				// Required alphas (generated using Wolfram Alpha and equation for
+				// EWMA alpha) if you want to hand-calculate the expected weights:
+				// - 0.181269
+				// - 0.329680
+				// - 0.451188
+				time.Minute * 1,
+				time.Minute * 2,
+				time.Minute * 3,
+			},
+			expectedWeights: []float64{
+				0.59063,
+				0.72559,
+				0.84940,
+			},
+		},
+		{
+			name: "old-ads-no-ewma-fields-case",
+			adSequence: []server_structs.ServerAd{
+				// Old ads will not set the relevant EWMA fields
+				{},
+				{},
+				{},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * 1,
+				time.Minute * 1,
+			},
+			expectedWeights: []float64{
+				// Should default to steady 1s
+				1.0,
+				1.0,
+			},
+		},
+		{
+			// Out of bounds weights should be detected and result
+			// in setting the weight to 1.0
+			name: "oob-starting-ad-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: -0.5}, // Out of bounds starting weight
+				{Status: metrics.StatusOK.String()},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * 1,
+			},
+			expectedWeights: []float64{
+				1.0,
+			},
+		},
+		{
+			name: "negative-deltaT-case",
+			adSequence: []server_structs.ServerAd{
+				{StatusWeight: 0.5},
+				{Status: metrics.StatusCritical.String()},
+			},
+			deltaTs: []time.Duration{
+				time.Minute * -1,
+			},
+			expectedWeights: []float64{
+				0.5, // the previous weight will be imputed because alpha --> 0
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < len(tc.adSequence)-1; i++ {
+				// Overwrite any fields needed to calculate the desired deltaT
+				tc.adSequence[i].StatusWeightLastUpdate = time.Now().Add(-tc.deltaTs[i]).Unix()
+				populateEWMAStatusWeight(&tc.adSequence[i+1], &tc.adSequence[i])
+
+				// Check status weight calculation. Epsilon accounts for time lag, and mult by i+1 accounts
+				// for that lag accumulating over iterations
+				assert.InEpsilon(t, tc.expectedWeights[i], tc.adSequence[i+1].StatusWeight, float64(i+1)*0.0035,
+					"status weight is %d at index %d", tc.adSequence[i+1].StatusWeight, i+1)
+			}
+		})
+	}
+}
+
+func TestApplyDowntimeFilters(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	now := time.Now().UTC().UnixMilli()
+
+	activeDowntime := server_structs.Downtime{
+		ServerName: "active-new",
+		StartTime:  now - 1_000,
+		EndTime:    now + 1_000,
+	}
+	tempAllowedDowntime := server_structs.Downtime{
+		ServerName: "temp-allowed",
+		StartTime:  now - 500,
+		EndTime:    now + 500,
+	}
+	futureDowntime := server_structs.Downtime{
+		ServerName: "future-only",
+		StartTime:  now + 5_000,
+		EndTime:    now + 6_000,
+	}
+	indefDowntime := server_structs.Downtime{
+		ServerName: "indef",
+		StartTime:  now - 2_000,
+		EndTime:    server_structs.IndefiniteEndTime,
+	}
+	permFilteredDowntime := server_structs.Downtime{
+		ServerName: "perm-filtered",
+		StartTime:  now - 1_000,
+		EndTime:    now + 1_000,
+	}
+
+	offlineOnly := server_structs.Downtime{
+		ServerName: "offline-only",
+		StartTime:  now - 10_000,
+		EndTime:    now - 5_000,
+	}
+
+	allDowntimes := []server_structs.Downtime{
+		activeDowntime,
+		tempAllowedDowntime,
+		futureDowntime,
+		indefDowntime,
+		permFilteredDowntime,
+		offlineOnly,
+	}
+
+	currentFilters := map[string]filterType{
+		"perm-filtered":       permFiltered,
+		"temp-filter-cleanup": tempFiltered,
+		"temp-allowed":        tempAllowed,
+	}
+	currentFederation := map[string][]server_structs.Downtime{
+		"legacy": {
+			{ServerName: "legacy"},
+		},
+	}
+
+	newFilters, newFederation := applyDowntimeFilters(allDowntimes, currentFilters, currentFederation)
+
+	require.NotNil(t, newFilters)
+	require.NotNil(t, newFederation)
+
+	// Ensure the original maps are untouched.
+	assert.Contains(t, currentFilters, "temp-filter-cleanup")
+	assert.Contains(t, currentFederation, "legacy")
+
+	// tempFiltered entries should be removed from the new state.
+	_, exists := newFilters["temp-filter-cleanup"]
+	assert.False(t, exists)
+
+	// Existing filters that are not tempAllowed should stay as-is.
+	assert.Equal(t, permFiltered, newFilters["perm-filtered"])
+	// tempAllowed filters should be overwritten if there is an active downtime.
+	assert.Equal(t, tempFiltered, newFilters["temp-allowed"])
+
+	// Active downtimes should mark the server as tempFiltered.
+	assert.Equal(t, tempFiltered, newFilters["active-new"])
+	assert.Equal(t, tempFiltered, newFilters["indef"])
+
+	// Future downtimes should not mark servers as filtered yet.
+	_, exists = newFilters["future-only"]
+	assert.False(t, exists)
+
+	// Federation downtimes include every server from the provided list, including offline ones.
+	assert.Len(t, newFederation["active-new"], 1)
+	assert.Len(t, newFederation["offline-only"], 1)
+	assert.NotContains(t, newFederation, "legacy")
+}
+
+func TestGetCachedDowntimesDedup(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	serverName := "TEST_CACHE"
+	now := time.Now().UnixMilli()
+	dup := server_structs.Downtime{
+		UUID:        "dup-id",
+		ServerName:  serverName,
+		ServerID:    "server-id",
+		Source:      "cache",
+		StartTime:   now - 1_000,
+		EndTime:     now + 1_000,
+		Description: "cache downtime",
+	}
+	registry := server_structs.Downtime{
+		UUID:        "registry-id",
+		ServerName:  serverName,
+		Source:      "registry",
+		StartTime:   now + 10_000,
+		EndTime:     server_structs.IndefiniteEndTime,
+		Description: "registry downtime",
+	}
+
+	filteredServersMutex.Lock()
+	serverDowntimes = map[string][]server_structs.Downtime{
+		serverName: {dup},
+	}
+	federationDowntimes = map[string][]server_structs.Downtime{
+		serverName: {dup, registry},
+	}
+	filteredServersMutex.Unlock()
+
+	downtimes, err := getCachedDowntimes(serverName)
+	require.NoError(t, err)
+	require.Len(t, downtimes, 2)
+
+	assert.ElementsMatch(t, []string{"dup-id", "registry-id"}, []string{downtimes[0].UUID, downtimes[1].UUID})
 }

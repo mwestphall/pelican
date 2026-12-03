@@ -1,17 +1,21 @@
-import React, { useContext, useMemo, useRef, useState } from 'react';
+import React, { useContext, useRef, useState } from 'react';
 import { green, red } from '@mui/material/colors';
-import { Authenticated, secureFetch } from '@/helpers/login';
 import { Avatar, Box, IconButton, Tooltip, Typography } from '@mui/material';
-import { Block, Check, Delete, Edit, Person } from '@mui/icons-material';
-import { Alert, RegistryNamespace } from '@/index';
+import { Check, Delete, Edit, Person } from '@mui/icons-material';
+import Link from 'next/link';
+import { Alert, RegistryNamespace, User } from '@/index';
 import InformationDropdown from './InformationDropdown';
-import { getServerType, NamespaceIcon } from '@/components/Namespace/index';
+import { NamespaceIcon, userOwnsNamespace } from '@/components/Namespace/index';
 import { AlertContext, AlertDispatchContext } from '@/components/AlertProvider';
-import { User } from '@/index';
 import { useSWRConfig } from 'swr';
-import CodeBlock from '@/components/CodeBlock';
-import { approveNamespace, deleteNamespace } from '@/helpers/api';
+import {
+  approveNamespace,
+  deleteNamespace,
+  NAMESPACE_KEY,
+} from '@/helpers/api';
 import { alertOnError } from '@/helpers/util';
+import ConfirmButton from '@chtc/web-components/ConfirmButton';
+import NamespaceTitle from '@/components/Namespace/NamespaceTitle';
 
 export interface DeniedCardProps {
   namespace: RegistryNamespace;
@@ -21,7 +25,6 @@ export interface DeniedCardProps {
 }
 
 export const DeniedCard = ({ namespace, authenticated }: DeniedCardProps) => {
-  const ref = useRef<HTMLDivElement>(null);
   const [transition, setTransition] = useState<boolean>(false);
   const dispatch = useContext(AlertDispatchContext);
   const alert = useContext(AlertContext);
@@ -53,46 +56,45 @@ export const DeniedCard = ({ namespace, authenticated }: DeniedCardProps) => {
           bgcolor={'secondary'}
           onClick={() => setTransition(!transition)}
         >
-          <Box my={'auto'} ml={1} display={'flex'} flexDirection={'row'}>
-            <NamespaceIcon serverType={namespace.type} />
-            <Typography sx={{ pt: '2px' }}>{namespace.prefix}</Typography>
-          </Box>
+          <NamespaceTitle namespace={namespace} />
           <Box display={'flex'}>
             <Box my={'auto'} display={'flex'} flexDirection={'row'}>
-              {authenticated !== undefined &&
-                authenticated.user == namespace.admin_metadata.user_id && (
-                  <Box sx={{ borderRight: 'solid 1px #ececec', mr: 1 }}>
-                    <Tooltip title={'Created By You'}>
-                      <Avatar
-                        sx={{
-                          height: '40px',
-                          width: '40px',
-                          my: 'auto',
-                          mr: 2,
-                        }}
-                      >
-                        <Person />
-                      </Avatar>
-                    </Tooltip>
-                  </Box>
-                )}
+              {userOwnsNamespace(authenticated, namespace) && (
+                <Box sx={{ borderRight: 'solid 1px #ececec', mr: 1 }}>
+                  <Tooltip title={'Created By You'}>
+                    <Avatar
+                      sx={{
+                        height: '40px',
+                        width: '40px',
+                        my: 'auto',
+                        mr: 2,
+                      }}
+                    >
+                      <Person />
+                    </Avatar>
+                  </Tooltip>
+                </Box>
+              )}
               {authenticated?.role == 'admin' && (
                 <>
                   <Tooltip title={'Delete Registration'}>
-                    <IconButton
+                    <ConfirmButton
                       sx={{ bgcolor: '#ff00001a', mx: 1 }}
                       color={'error'}
-                      onClick={async (e) => {
+                      onClick={(e) => e.stopPropagation()}
+                      confirmNode={'Delete'}
+                      onConfirm={async (e) => {
                         e.stopPropagation();
                         await alertOnError(
-                          () => deleteNamespace(namespace.id),
+                          async () => await deleteNamespace(namespace.id),
                           'Could Not Delete Registration',
                           dispatch
                         );
+                        await mutate(NAMESPACE_KEY);
                       }}
                     >
                       <Delete />
-                    </IconButton>
+                    </ConfirmButton>
                   </Tooltip>
                   <Tooltip title={'Approve Registration'}>
                     <IconButton
@@ -105,7 +107,7 @@ export const DeniedCard = ({ namespace, authenticated }: DeniedCardProps) => {
                           'Could Not Approve Registration',
                           dispatch
                         );
-                        setTimeout(() => mutate('getExtendedNamespaces'), 600);
+                        mutate(NAMESPACE_KEY);
                       }}
                     >
                       <Check />
@@ -113,14 +115,27 @@ export const DeniedCard = ({ namespace, authenticated }: DeniedCardProps) => {
                   </Tooltip>
                 </>
               )}
+              {(authenticated?.role == 'admin' ||
+                userOwnsNamespace(authenticated, namespace)) && (
+                <Tooltip title={'Edit and Resubmit Registration'}>
+                  <Link
+                    href={`/registry/${namespace.type}/edit/?id=${namespace.id}`}
+                  >
+                    <IconButton
+                      onClick={(e: React.MouseEvent) => e.stopPropagation()}
+                    >
+                      <Edit />
+                    </IconButton>
+                  </Link>
+                </Tooltip>
+              )}
             </Box>
           </Box>
         </Box>
-        <Box ref={ref}>
+        <Box>
           <InformationDropdown
             adminMetadata={namespace.admin_metadata}
             transition={transition}
-            parentRef={ref}
           />
         </Box>
       </Box>

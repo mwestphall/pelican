@@ -21,7 +21,6 @@ package director
 import (
 	"fmt"
 	"net/http"
-	"path"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -41,30 +40,7 @@ type (
 	// A response struct for a server Ad that provides a minimal view into the servers data
 	listServerResponse struct {
 		Name                string                           `json:"name"`
-		StorageType         server_structs.OriginStorageType `json:"storageType"`
-		DisableDirectorTest bool                             `json:"disableDirectorTest"`
-		// AuthURL is Deprecated. For Pelican severs, URL is used as the base URL for object access.
-		// This is to maintain compatibility with the topology servers, where it uses AuthURL for
-		// accessing protected objects and URL for public objects.
-		AuthURL           string                      `json:"authUrl"`
-		BrokerURL         string                      `json:"brokerUrl"`
-		URL               string                      `json:"url"`    // This is server's XRootD URL for file transfer
-		WebURL            string                      `json:"webUrl"` // This is server's Web interface and API
-		Type              string                      `json:"type"`
-		Latitude          float64                     `json:"latitude"`
-		Longitude         float64                     `json:"longitude"`
-		Caps              server_structs.Capabilities `json:"capabilities"`
-		Filtered          bool                        `json:"filtered"`
-		FilteredType      string                      `json:"filteredType"`
-		FromTopology      bool                        `json:"fromTopology"`
-		HealthStatus      HealthTestStatus            `json:"healthStatus"`
-		IOLoad            float64                     `json:"ioLoad"`
-		NamespacePrefixes []string                    `json:"namespacePrefixes"`
-	}
-
-	// A response struct for a server Ad that provides a detailed view into the servers data
-	serverResponse struct {
-		Name                string                           `json:"name"`
+		ServerID            string                           `json:"serverId"`
 		StorageType         server_structs.OriginStorageType `json:"storageType"`
 		DisableDirectorTest bool                             `json:"disableDirectorTest"`
 		// AuthURL is Deprecated. For Pelican severs, URL is used as the base URL for object access.
@@ -75,50 +51,63 @@ type (
 		URL          string                      `json:"url"`    // This is server's XRootD URL for file transfer
 		WebURL       string                      `json:"webUrl"` // This is server's Web interface and API
 		Type         string                      `json:"type"`
+		Coordinate   server_structs.Coordinate   `json:"coordinate"`
 		Latitude     float64                     `json:"latitude"`
 		Longitude    float64                     `json:"longitude"`
 		Caps         server_structs.Capabilities `json:"capabilities"`
 		Filtered     bool                        `json:"filtered"`
 		FilteredType string                      `json:"filteredType"`
+		Downtimes    []server_structs.Downtime   `json:"downtimes"`
 		FromTopology bool                        `json:"fromTopology"`
-		HealthStatus HealthTestStatus            `json:"healthStatus"`
-		IOLoad       float64                     `json:"ioLoad"`
-		Namespaces   []NamespaceAdV2Response     `json:"namespaces"`
+		// HealthStatus and ServerStatus should really have been the same concept
+		// (some component of the server can indicate its health, affecting the
+		// overall server's health), but it looks like they grew organically and
+		// bringing them into a single concept would be a breaking change.
+		// HealthStatus is for the director-->XRootDServer health test, while
+		// ServerStatus is for the Origin/Cache to report other aspects of its health
+		HealthStatus           HealthTestStatus `json:"healthStatus"`
+		ServerStatus           string           `json:"serverStatus"`
+		IOLoad                 float64          `json:"ioLoad"`
+		StatusWeight           float64          `json:"statusWeight"`           // The current EWMA-derived weight for this server's status, populated by the Director
+		StatusWeightLastUpdate int64            `json:"statusWeightLastUpdate"` // The last time the status weight was updated, in epoch seconds
+		RegistryPrefix         string           `json:"registryPrefix"`
+		NamespacePrefixes      []string         `json:"namespacePrefixes"`
+		Version                string           `json:"version"`
 	}
 
-	// TokenIssuerResponse creates a response struct for TokenIssuer
-	TokenIssuerResponse struct {
-		BasePaths       []string `json:"basePaths"`
-		RestrictedPaths []string `json:"restrictedPaths"`
-		IssuerUrl       string   `json:"issuer"`
-	}
-
-	// TokenGenResponse creates a response struct for TokenGen
-	TokenGenResponse struct {
-		Strategy         server_structs.StrategyType `json:"strategy"`
-		VaultServer      string                      `json:"vaultServer"`
-		MaxScopeDepth    uint                        `json:"maxScopeDepth"`
-		CredentialIssuer string                      `json:"issuer"`
-	}
-
-	// NamespaceAdV2Response creates a response struct for NamespaceAdV2
-	NamespaceAdV2Response struct {
-		Path         string                      `json:"path"`
-		Caps         server_structs.Capabilities `json:"capabilities"`
-		Generation   []TokenGenResponse          `json:"tokenGeneration"`
-		Issuer       []TokenIssuerResponse       `json:"tokenIssuer"`
-		FromTopology bool                        `json:"fromTopology"`
-	}
-
-	// NamespaceAdV2MappedResponse creates a response struct for NamespaceAdV2 with mapped origins and caches
-	NamespaceAdV2MappedResponse struct {
-		Path         string                      `json:"path"`
-		Caps         server_structs.Capabilities `json:"capabilities"`
-		Generation   []TokenGenResponse          `json:"tokenGeneration"`
-		Issuer       []TokenIssuerResponse       `json:"tokenIssuer"`
-		FromTopology bool                        `json:"fromTopology"`
-		Origins      []string                    `json:"origins"`
-		Caches       []string                    `json:"caches"`
+	// A response struct for a server Ad that provides a detailed view into the servers data
+	// ** BE WARNED **
+	// This struct and associated functions need to be kept in sync with BOTH the listServerResponse
+	// and the server_structs.ServerAd.
+	serverResponse struct {
+		Name                string                           `json:"name"`
+		ServerID            string                           `json:"serverId"`
+		RegistryPrefix      string                           `json:"registryPrefix"`
+		StorageType         server_structs.OriginStorageType `json:"storageType"`
+		DisableDirectorTest bool                             `json:"disableDirectorTest"`
+		// AuthURL is Deprecated. For Pelican severs, URL is used as the base URL for object access.
+		// This is to maintain compatibility with the topology servers, where it uses AuthURL for
+		// accessing protected objects and URL for public objects.
+		AuthURL                string                               `json:"authUrl"`
+		BrokerURL              string                               `json:"brokerUrl"`
+		URL                    string                               `json:"url"`    // This is server's XRootD URL for file transfer
+		WebURL                 string                               `json:"webUrl"` // This is server's Web interface and API
+		Type                   string                               `json:"type"`
+		Coordinate             server_structs.Coordinate            `json:"coordinate"`
+		Latitude               float64                              `json:"latitude"`
+		Longitude              float64                              `json:"longitude"`
+		Caps                   server_structs.Capabilities          `json:"capabilities"`
+		Filtered               bool                                 `json:"filtered"`
+		FilteredType           string                               `json:"filteredType"`
+		Downtimes              []server_structs.Downtime            `json:"downtimes"`
+		FromTopology           bool                                 `json:"fromTopology"`
+		HealthStatus           HealthTestStatus                     `json:"healthStatus"`
+		ServerStatus           string                               `json:"serverStatus"` // see comment in listServerResponse
+		IOLoad                 float64                              `json:"ioLoad"`
+		StatusWeight           float64                              `json:"statusWeight"`           // The current EWMA-derived weight for this server's status, populated by the Director
+		StatusWeightLastUpdate int64                                `json:"statusWeightLastUpdate"` // The last time the status weight was updated, in epoch seconds
+		Namespaces             []server_structs.NamespaceAdResponse `json:"namespaces"`
+		Version                string                               `json:"version"`
 	}
 
 	statRequest struct {
@@ -175,15 +164,15 @@ func listServers(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, resList)
 }
 
-// Convert NamespaceAdV2 to namespaceResponse
-func namespaceAdV2ToResponse(ns *server_structs.NamespaceAdV2) NamespaceAdV2Response {
-	res := NamespaceAdV2Response{
+// Convert NamespaceAd to namespaceResponse
+func namespaceAdToResponse(ns *server_structs.NamespaceAd) server_structs.NamespaceAdResponse {
+	res := server_structs.NamespaceAdResponse{
 		Path:         ns.Path,
 		Caps:         ns.Caps,
 		FromTopology: ns.FromTopology,
 	}
 	for _, gen := range ns.Generation {
-		res.Generation = append(res.Generation, TokenGenResponse{
+		res.Generation = append(res.Generation, server_structs.TokenGenResponse{
 			Strategy:         gen.Strategy,
 			VaultServer:      gen.VaultServer,
 			MaxScopeDepth:    gen.MaxScopeDepth,
@@ -191,7 +180,7 @@ func namespaceAdV2ToResponse(ns *server_structs.NamespaceAdV2) NamespaceAdV2Resp
 		})
 	}
 	for _, issuer := range ns.Issuer {
-		res.Issuer = append(res.Issuer, TokenIssuerResponse{
+		res.Issuer = append(res.Issuer, server_structs.TokenIssuerResponse{
 			BasePaths:       issuer.BasePaths,
 			RestrictedPaths: issuer.RestrictedPaths,
 			IssuerUrl:       issuer.IssuerUrl.String(),
@@ -200,10 +189,10 @@ func namespaceAdV2ToResponse(ns *server_structs.NamespaceAdV2) NamespaceAdV2Resp
 	return res
 }
 
-// namespaceAdV2ToMappedResponse converts a NamespaceAdV2 to a NamespaceAdV2MappedResponse
-func namespaceAdV2ToMappedResponse(ns *server_structs.NamespaceAdV2) NamespaceAdV2MappedResponse {
-	nsRes := namespaceAdV2ToResponse(ns)
-	return NamespaceAdV2MappedResponse{
+// namespaceAdToMappedResponse converts a NamespaceAd to a NamespaceAdMappedResponse
+func namespaceAdToMappedResponse(ns *server_structs.NamespaceAd) server_structs.NamespaceAdMappedResponse {
+	nsRes := namespaceAdToResponse(ns)
+	return server_structs.NamespaceAdMappedResponse{
 		Path:       nsRes.Path,
 		Caps:       nsRes.Caps,
 		Generation: nsRes.Generation,
@@ -231,6 +220,8 @@ func advertisementToServerResponse(ad *server_structs.Advertisement) serverRespo
 	filtered, ft := checkFilter(ad.Name)
 	res := serverResponse{
 		Name:                ad.Name,
+		ServerID:            ad.ServerID,
+		RegistryPrefix:      ad.RegistryPrefix,
 		StorageType:         ad.StorageType,
 		DisableDirectorTest: ad.DisableDirectorTest,
 		BrokerURL:           ad.BrokerURL.String(),
@@ -243,12 +234,15 @@ func advertisementToServerResponse(ad *server_structs.Advertisement) serverRespo
 		Caps:                ad.Caps,
 		Filtered:            filtered,
 		FilteredType:        ft.String(),
+		Downtimes:           ad.Downtimes,
 		FromTopology:        ad.FromTopology,
 		HealthStatus:        healthStatus,
+		ServerStatus:        ad.Status,
 		IOLoad:              ad.GetIOLoad(),
+		Version:             ad.Version,
 	}
 	for _, ns := range ad.NamespaceAds {
-		nsRes := namespaceAdV2ToResponse(&ns)
+		nsRes := namespaceAdToResponse(&ns)
 		res.Namespaces = append(res.Namespaces, nsRes)
 	}
 	return res
@@ -258,6 +252,8 @@ func advertisementToServerResponse(ad *server_structs.Advertisement) serverRespo
 func serverResponseToListServerResponse(res serverResponse) listServerResponse {
 	listRes := listServerResponse{
 		Name:                res.Name,
+		ServerID:            res.ServerID,
+		RegistryPrefix:      res.RegistryPrefix,
 		StorageType:         res.StorageType,
 		DisableDirectorTest: res.DisableDirectorTest,
 		BrokerURL:           res.BrokerURL,
@@ -270,9 +266,12 @@ func serverResponseToListServerResponse(res serverResponse) listServerResponse {
 		Caps:                res.Caps,
 		Filtered:            res.Filtered,
 		FilteredType:        res.FilteredType,
+		Downtimes:           res.Downtimes,
 		FromTopology:        res.FromTopology,
 		HealthStatus:        res.HealthStatus,
+		ServerStatus:        res.ServerStatus,
 		IOLoad:              res.IOLoad,
+		Version:             res.Version,
 	}
 	for _, ns := range res.Namespaces {
 		listRes.NamespacePrefixes = append(listRes.NamespacePrefixes, ns.Path)
@@ -331,17 +330,17 @@ func listServerNamespaces(ctx *gin.Context) {
 		})
 		return
 	}
-	var nsRes []NamespaceAdV2Response
+	var nsRes []server_structs.NamespaceAdResponse
 	for _, n := range server.NamespaceAds {
-		nsRes = append(nsRes, namespaceAdV2ToResponse(&n))
+		nsRes = append(nsRes, namespaceAdToResponse(&n))
 	}
 	ctx.JSON(http.StatusOK, nsRes)
 }
 
 // Get list of all namespaces as a response
-func listNamespaceResponses() []NamespaceAdV2MappedResponse {
+func listNamespaceResponses() []server_structs.NamespaceAdMappedResponse {
 
-	namespaceMap := make(map[string]NamespaceAdV2MappedResponse)
+	namespaceMap := make(map[string]server_structs.NamespaceAdMappedResponse)
 
 	for _, a := range listAdvertisement([]server_structs.ServerType{server_structs.OriginType, server_structs.CacheType}) {
 		s := a.ServerAd
@@ -349,7 +348,7 @@ func listNamespaceResponses() []NamespaceAdV2MappedResponse {
 
 			// If the namespace is not in the map, add it
 			if _, ok := namespaceMap[ns.Path]; !ok {
-				namespaceMap[ns.Path] = namespaceAdV2ToMappedResponse(&ns)
+				namespaceMap[ns.Path] = namespaceAdToMappedResponse(&ns)
 			}
 
 			// Add the server name to its type
@@ -373,12 +372,12 @@ func listNamespacesHandler(ctx *gin.Context) {
 
 // Issue a stat query to origins for an object and return which origins serve the object
 func queryOrigins(ctx *gin.Context) {
-	pathParam := ctx.Param("path")
-	path := path.Clean(pathParam)
+	requestId := getRequestID(ctx)
+	path := getObjectPathFromRequest(ctx)
 	if path == "" || strings.HasSuffix(path, "/") {
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
-			Msg:    "Path should not be empty or ended with slash '/'",
+			Msg:    "Path should not be empty or ended with slash '/': Request ID: " + requestId.String(),
 		})
 		return
 	}
@@ -386,7 +385,7 @@ func queryOrigins(ctx *gin.Context) {
 	if ctx.ShouldBindQuery(&queryParams) != nil {
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
-			Msg:    "Invalid query parameters",
+			Msg:    "Invalid query parameters: Request ID: " + requestId.String(),
 		})
 		return
 	}
@@ -395,6 +394,44 @@ func queryOrigins(ctx *gin.Context) {
 	if authHeader != "" {
 		token = strings.TrimPrefix(authHeader, "Bearer ")
 	}
+
+	oAds, _, err := getSortedAds(ctx, requestId)
+	if err != nil {
+		switch err.(type) {
+		case noOriginsForNsErr:
+			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    fmt.Sprintf("No origins found for the requested path: %v: Request ID: %s", err, requestId.String()),
+			})
+		case noOriginsForReqErr:
+			ctx.JSON(http.StatusMethodNotAllowed, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg: fmt.Sprintf("Discovered origins for the namespace, but none support the request: %v: "+
+					"See '%s' to troubleshoot available origins/caches and their capabilities: Request ID: %s", err, param.Server_ExternalWebUrl.GetString(), requestId.String()),
+			})
+		case objectNotFoundErr:
+			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    fmt.Sprintf("No origins reported possession of the object: %v: Are you sure it exists?: Request ID: %s", err, requestId.String()),
+			})
+		case directorStartupErr:
+			ctx.JSON(http.StatusTooManyRequests, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    fmt.Sprintf("%v: Request ID: %s", err, requestId.String()),
+			})
+		default:
+			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    fmt.Sprintf("Failed to get/sort origin ads for the requested path: %v: Request ID: %s", err, requestId.String()),
+			})
+		}
+	}
+
+	origins := make([]server_structs.ServerAd, 0, len(oAds))
+	for _, oAd := range oAds {
+		origins = append(origins, oAd.ServerAd)
+	}
+
 	qr := NewObjectStat().Query(
 		ctx,
 		path,
@@ -402,6 +439,7 @@ func queryOrigins(ctx *gin.Context) {
 		queryParams.MinResponses,
 		queryParams.MaxResponses,
 		WithToken(token),
+		withOriginAds(origins),
 	)
 	if qr.Status == querySuccessful {
 		ctx.JSON(http.StatusOK, qr)
@@ -447,140 +485,48 @@ func queryOrigins(ctx *gin.Context) {
 	}
 }
 
-// A gin route handler that given a server hostname through path variable `name`,
-// checks and adds the server to a list of servers to be bypassed when the director redirects
-// object requests from the client
-func handleFilterServer(ctx *gin.Context) {
-	sn := strings.TrimPrefix(ctx.Param("name"), "/")
-	if sn == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "'name' is a required path parameter",
-		})
-		return
-	}
-	filtered, filterType := checkFilter(sn)
-	if filtered {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprint("Can't filter a server that already has been fitlered with type ", filterType),
-		})
-		return
-	}
-	filteredServersMutex.Lock()
-	defer filteredServersMutex.Unlock()
-
-	// Backup the original filter type to revert in case of failure
-	originalFilterType, hasOriginalFilter := filteredServers[sn]
-
-	// Decide new filter type and update map
-	// If we previously temporarily allowed a server, we switch to permFiltered (reset)
-	newFilterType := tempFiltered
-	if filterType == tempAllowed {
-		newFilterType = permFiltered
-	}
-	filteredServers[sn] = newFilterType
-
-	// Attempt to persist change in the database
-	if err := setServerDowntimeFn(sn, newFilterType); err != nil {
-		// Revert the change in filteredServers if SetServerDowntime fails
-		if hasOriginalFilter {
-			filteredServers[sn] = originalFilterType
-		} else {
-			delete(filteredServers, sn)
-		}
-
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to persist server downtime due to database error",
-		})
-		return
-	}
-
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{Status: server_structs.RespOK, Msg: "success"})
-}
-
-// A gin route handler that given a server hostname through path variable `name`,
-// checks and removes the server from a list of servers to be bypassed when the director redirects
-// object requests from the client
-func handleAllowServer(ctx *gin.Context) {
-	sn := strings.TrimPrefix(ctx.Param("name"), "/")
-	if sn == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "'name' is a required path parameter",
-		})
-		return
-	}
-	filtered, ft := checkFilter(sn)
-	if !filtered {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Can't allow server %s that is not being filtered", sn),
-		})
-		return
-	}
-
-	filteredServersMutex.Lock()
-	defer filteredServersMutex.Unlock()
-
-	// Backup the original filter (downtime) type to revert in case of failure
-	originalFilterType, hasOriginalFilter := filteredServers[sn]
-
-	// Perform actions based on the current filter type
-	if ft == tempFiltered {
-		// Temporarily filtered server: allow it by removing from map
-		delete(filteredServers, sn)
-
-		if err := deleteServerDowntimeFn(sn); err != nil {
-			// Revert the change in filteredServers if DeleteServerDowntime fails
-			if hasOriginalFilter {
-				filteredServers[sn] = originalFilterType
-			} else {
-				delete(filteredServers, sn)
-			}
-
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to remove the downtime of server %s in director db", sn),
-			})
-			return
-		}
-	} else if ft == permFiltered {
-		// Permanently filtered server: temporarily allow it
-		filteredServers[sn] = tempAllowed
-
-		if err := setServerDowntimeFn(sn, tempAllowed); err != nil {
-			// Revert the change in filteredServers if SetServerDowntime fails
-			if hasOriginalFilter {
-				filteredServers[sn] = originalFilterType
-			} else {
-				delete(filteredServers, sn)
-			}
-
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to remove the downtime of server %s in director db", sn),
-			})
-			return
-		}
-	} else if ft == topoFiltered {
-		// Server is disabled by OSG Topology
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Can't allow server %s that is disabled by the OSG Topology. Contact OSG admin at support@osg-htc.org to enable the server.", sn),
-		})
-		return
-	}
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{Status: server_structs.RespOK, Msg: "success"})
-}
-
 // Endpoint for director support contact information
 func handleDirectorContact(ctx *gin.Context) {
 	email := param.Director_SupportContactEmail.GetString()
 	url := param.Director_SupportContactUrl.GetString()
 
 	ctx.JSON(http.StatusOK, supportContactRes{Email: email, Url: url})
+}
+
+// List in-memory downtimes for all servers.
+// Aggregate downtimes from registry, topology and origin/cache servers.
+func listDowntimeDetails(ctx *gin.Context) {
+	downtimes, err := getCachedDowntimes("")
+	if err != nil {
+		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Server not found: " + err.Error(),
+		})
+		return
+	}
+	ctx.JSON(http.StatusOK, downtimes)
+}
+
+// Get in-memory downtimes for a specific server.
+// Aggregate downtimes from registry, topology and origin/cache servers.
+func getDowntimeDetails(ctx *gin.Context) {
+	serverName := ctx.Param("name")
+	downtimes, err := getCachedDowntimes(serverName)
+	if err != nil {
+		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Server not found: " + err.Error(),
+		})
+		return
+	}
+	ctx.JSON(http.StatusOK, downtimes)
+}
+
+// Get the current federation metadata discrepancy status.
+// This compares what the Director serves vs what the Discovery URL serves.
+func getFederationDiscrepancy(ctx *gin.Context) {
+	discrepancy := GetMetadataDiscrepancy()
+	ctx.JSON(http.StatusOK, discrepancy)
 }
 
 func RegisterDirectorWebAPI(router *gin.RouterGroup) {
@@ -590,11 +536,12 @@ func RegisterDirectorWebAPI(router *gin.RouterGroup) {
 		directorWebAPI.GET("/servers", listServers)
 		directorWebAPI.GET("/servers/:name", getServerHandler)
 		directorWebAPI.GET("/servers/:name/namespaces", listServerNamespaces)
-		directorWebAPI.PATCH("/servers/filter/*name", web_ui.AuthHandler, web_ui.AdminAuthHandler, handleFilterServer)
-		directorWebAPI.PATCH("/servers/allow/*name", web_ui.AuthHandler, web_ui.AdminAuthHandler, handleAllowServer)
+		directorWebAPI.GET("/servers/:name/downtimes", getDowntimeDetails)
 		directorWebAPI.GET("/servers/origins/stat/*path", web_ui.AuthHandler, queryOrigins)
 		directorWebAPI.HEAD("/servers/origins/stat/*path", web_ui.AuthHandler, queryOrigins)
 		directorWebAPI.GET("/namespaces", listNamespacesHandler)
 		directorWebAPI.GET("/contact", handleDirectorContact)
+		directorWebAPI.GET("/downtimes", listDowntimeDetails)
+		directorWebAPI.GET("/federation/discrepancy", web_ui.AuthHandler, web_ui.AdminAuthHandler, getFederationDiscrepancy)
 	}
 }

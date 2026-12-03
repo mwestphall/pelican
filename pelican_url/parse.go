@@ -1,6 +1,6 @@
 /***************************************************************
 *
-* Copyright (C) 2024, University of Nebraska-Lincoln
+* Copyright (C) 2025, Pelican Project, Morgridge Institute for Research
 *
 * Licensed under the Apache License, Version 2.0 (the "License"); you
 * may not use this file except in compliance with the License.  You may
@@ -25,6 +25,8 @@ import (
 	"strings"
 
 	"github.com/pkg/errors"
+
+	"github.com/pelicanplatform/pelican/error_codes"
 )
 
 type (
@@ -124,8 +126,9 @@ func AllowUnknownQueryParams(d bool) ParseOption {
 	}
 }
 
-// Check whether the provided scheme is one Peliacan understands
-func schemeUnderstood(scheme string) bool {
+// IsPelicanScheme returns true if the given URL scheme (or scheme+token combo)
+// represents a known Pelican federation scheme (pelican, osdf, stash).
+func IsPelicanScheme(scheme string) bool {
 	for _, validScheme := range ValidSchemes {
 		// HTCondor may prepend token+ to the scheme, so we need to allow that
 		if scheme == validScheme || strings.HasSuffix(scheme, "+"+validScheme) {
@@ -133,6 +136,15 @@ func schemeUnderstood(scheme string) bool {
 		}
 	}
 	return false
+}
+
+// IsPelicanURL returns true if the input string is a URL with a known Pelican scheme.
+func IsPelicanURL(input string) bool {
+	u, err := url.Parse(input)
+	if err != nil || u.Scheme == "" {
+		return false
+	}
+	return IsPelicanScheme(u.Scheme)
 }
 
 // Given a scheme that may have an embedded token, normalize it to the base scheme.
@@ -179,7 +191,21 @@ func validateOsdfStashUrl(parsedUrl *url.URL) error {
 
 func validatePelicanUrl(parsedUrl *url.URL) error {
 	if parsedUrl.Host == "" {
-		return errors.New(fmt.Sprintf("pelican URL '%s' is invalid because it has no host", parsedUrl.String()))
+		errMsg := fmt.Sprintf("pelican URL '%s' is invalid because it has no host", parsedUrl.String())
+		// If the path is non-empty, the user likely used pelican:/// (three slashes) instead of
+		// pelican:// (two slashes). Extract the first path segment as the likely intended host
+		// and suggest the corrected form.
+		if parsedUrl.Path != "" {
+			pathParts := strings.SplitN(strings.TrimPrefix(parsedUrl.Path, "/"), "/", 2)
+			if len(pathParts) > 0 && pathParts[0] != "" {
+				remainingPath := ""
+				if len(pathParts) > 1 {
+					remainingPath = "/" + pathParts[1]
+				}
+				errMsg = fmt.Sprintf("%s; did you mean 'pelican://%s%s'?", errMsg, pathParts[0], remainingPath)
+			}
+		}
+		return error_codes.NewParameterError(fmt.Errorf("%s", errMsg))
 	}
 	return nil
 }
@@ -227,7 +253,7 @@ func Parse(rawUrl string, parseOpts []ParseOption, discoveryOpts []DiscoveryOpti
 	// if the user has configured Federation.DiscoveryUrl/DirectorUrl in their config or run the client with `-f <discovery-url>`.
 	// However, the object paths should be combined with the discovery URL to form a complete URL _before_ trying to
 	// parse it as a PelicanURL. This allows URL parsing to be ambivalent about config.
-	if !schemeUnderstood(parsedUrl.Scheme) {
+	if !IsPelicanScheme(parsedUrl.Scheme) {
 		return nil, &SchemeError{Scheme: parsedUrl.Scheme}
 	}
 

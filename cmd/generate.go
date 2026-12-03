@@ -1,6 +1,8 @@
+//go:build server
+
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -51,21 +53,22 @@ for JWT signature verification.
 		`,
 		RunE:         keygenMain,
 		SilenceUsage: true,
+		Deprecated:   "This command will be removed in a future release. Use `pelican key create` instead.",
 	}
 
 	outPasswordPath string
 	inPasswordPath  string
-
-	privateKeyPath string
-	publicKeyPath  string
+	privateKeyPath  string
+	publicKeyPath   string
 )
 
 func init() {
+	rootCmd.AddCommand(generateCmd)
 	generateCmd.AddCommand(keygenCmd, passwordCmd)
 
 	passwordCmd.Flags().StringVarP(&outPasswordPath, "output", "o", "", "The path to the generate htpasswd password file. Default: ./server-web-passwd")
 	passwordCmd.Flags().StringVarP(&inPasswordPath, "password", "p", "", "The path to the file containing the password. Will take from terminal input if not provided")
 
-	keygenCmd.Flags().StringVar(&privateKeyPath, "private-key", "", "The path to the generate private key file. Default: ./issuer.jwk")
+	keygenCmd.Flags().StringVar(&privateKeyPath, "private-key", "", "The path to the generate private key file. Default: ./private-key.pem")
 	keygenCmd.Flags().StringVar(&publicKeyPath, "public-key", "", "The path to the generate public key file. Default: ./issuer-pub.jwks")
 }

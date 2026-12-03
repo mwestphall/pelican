@@ -18,25 +18,11 @@
 
 'use client';
 
-import {
-  Box,
-  Grid,
-  Typography,
-  Collapse,
-  Alert,
-  Skeleton,
-} from '@mui/material';
-import React, {
-  ReactNode,
-  Suspense,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-} from 'react';
+import { Grid, Skeleton } from '@mui/material';
+import React, { useContext, useEffect, useState } from 'react';
 
 import AuthenticatedContent from '@/components/layout/AuthenticatedContent';
-import { RegistryNamespace, Alert as AlertType } from '@/index';
+import { RegistryNamespace } from '@/index';
 import Form from '@/app/registry/components/Form';
 import { submitNamespaceForm } from '@/app/registry/components/util';
 import { getNamespace } from '@/helpers/api';
@@ -121,12 +107,17 @@ const PutPage = ({ update }: NamespaceFormPage) => {
         }
       }
     })();
-  }, []);
+  }, [dispatch]);
 
   return (
     <AuthenticatedContent redirect={true} boxProps={{ width: '100%' }}>
       <Grid container spacing={2}>
-        <Grid item xs={12} lg={8}>
+        <Grid
+          size={{
+            xs: 12,
+            lg: 8,
+          }}
+        >
           {namespace ? (
             <Form
               namespace={namespace}
@@ -144,7 +135,11 @@ const PutPage = ({ update }: NamespaceFormPage) => {
             <Skeleton variant='rectangular' width='100%' height={400} />
           )}
         </Grid>
-        <Grid item lg={4}></Grid>
+        <Grid
+          size={{
+            lg: 4,
+          }}
+        ></Grid>
       </Grid>
     </AuthenticatedContent>
   );

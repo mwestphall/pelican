@@ -6,7 +6,19 @@ const stringToTime = (time: string) => {
   return new Date(Date.parse(time)).toLocaleString();
 };
 
-export const getEnabledServers = async (): Promise<ServerType[]> => {
+export interface ServerInfo {
+  servers: ServerType[];
+  /**
+   * True when this server runs an Origin with Origin.EnableStandaloneMode --
+   * it belongs to no federation, so there is no registry to register at, no
+   * director to advertise to, and nothing consuming its downtime records.
+   * Pages use this to hide federation-only affordances rather than render
+   * them as permanently broken.
+   */
+  standaloneOrigin: boolean;
+}
+
+export const getServerInfo = async (): Promise<ServerInfo> => {
   const response = await fetch('/api/v1.0/servers');
   if (response.ok) {
     const data = await response.json();
@@ -14,13 +26,17 @@ export const getEnabledServers = async (): Promise<ServerType[]> => {
 
     if (servers == undefined) {
       console.error('No servers found', response);
-      return [];
+      return { servers: [], standaloneOrigin: false };
     }
 
-    return servers;
+    return { servers, standaloneOrigin: !!data?.standaloneOrigin };
   }
 
-  return [];
+  return { servers: [], standaloneOrigin: false };
+};
+
+export const getEnabledServers = async (): Promise<ServerType[]> => {
+  return (await getServerInfo()).servers;
 };
 
 export const getOauthEnabledServers = async () => {
@@ -92,15 +108,16 @@ export const average = (arr: number[]) => {
   return arr.reduce((a, b) => a + b, 0) / arr.length;
 };
 
-type ErrorWithCause = Error & { cause?: Error };
+export type ErrorWithCause = Error & { cause?: Error };
 
 /**
  * If an error is caught from f then display the error via an alert UI
  */
 export async function alertOnError<T = any>(
-  f: () => Promise<T> | T | undefined,
+  f: () => Promise<T> | T,
   title: string = 'Error',
-  dispatch: Dispatch<AlertReducerAction>
+  dispatch: Dispatch<AlertReducerAction>,
+  passError: boolean = false
 ) {
   try {
     return await f();
@@ -115,6 +132,11 @@ export async function alertOnError<T = any>(
           onClose: () => dispatch({ type: 'closeAlert' }),
         },
       });
+
+      // Re throw the error if requested
+      if (passError) {
+        throw error;
+      }
     }
   }
 }
@@ -137,4 +159,42 @@ export const errorToString = (error: ErrorWithCause): string => {
   }
 
   return `${error.message}`;
+};
+
+/**
+ * Multi-sort objects, prioritizing the first sort function
+ */
+export const multiSort = <T>(arr: T[], ...args: ((a: T, b: T) => number)[]) => {
+  return arr.sort((a, b) => {
+    for (const fn of args) {
+      const result = fn(a, b);
+      if (result !== 0) {
+        return result;
+      }
+    }
+    return 0;
+  });
+};
+
+/**
+ * Convert an object to a string key that is robust to unsorted lists
+ */
+export const objectToDeterministicString = (o: any): string => {
+  return Object.keys(o)
+    .sort()
+    .reduce((p, k) => {
+      const value = o[k];
+
+      // If the value is an array then ignore it
+      if (Array.isArray(value)) {
+        return p;
+      }
+
+      // If the object is an object then convert it to a string
+      if (typeof value === 'object' && value !== null) {
+        return p + k + ':' + objectToDeterministicString(value);
+      }
+
+      return p + k + ':' + value;
+    }, '');
 };

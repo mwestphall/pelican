@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -28,6 +28,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/docs"
 )
 
@@ -38,7 +39,10 @@ type Match struct {
 }
 
 func configGet(cmd *cobra.Command, args []string) {
-	currentConfig := initClientAndServerConfig(viper.GetViper())
+	currentConfig := initClientAndServerConfig(viper.GetViper(), ConfigLoadOptions{
+		Service:       service,
+		WithDiscovery: withDiscovery,
+	})
 
 	configValues := make(map[string]string)
 	flattenConfig(currentConfig, "", configValues)
@@ -67,10 +71,6 @@ func configGet(cmd *cobra.Command, args []string) {
 				continue
 			}
 
-			if docParam.Deprecated && !includeDeprecated {
-				continue
-			}
-
 			if len(components) > 0 {
 				componentsCheckFailed := true
 				for _, c := range components {
@@ -92,19 +92,44 @@ func configGet(cmd *cobra.Command, args []string) {
 			for _, arg := range args {
 				argLower := strings.ToLower(arg)
 
-				if strings.Contains(strings.ToLower(key), argLower) {
-					highlightedKey = highlightSubstring(key, arg, color.FgYellow)
-					matchesFound = true
-				}
+				if exactMatch {
+					// Exact match comparison
+					if strings.EqualFold(key, arg) {
+						highlightedKey = highlightSubstring(key, arg, color.FgYellow)
+						matchesFound = true
+					}
 
-				if strings.Contains(strings.ToLower(valueStr), argLower) {
-					highlightedValue = highlightSubstring(valueStr, arg, color.FgYellow)
-					matchesFound = true
+					if strings.EqualFold(valueStr, arg) {
+						highlightedValue = highlightSubstring(valueStr, arg, color.FgYellow)
+						matchesFound = true
+					}
+				} else {
+					// Substring match (existing behavior)
+					if strings.Contains(strings.ToLower(key), argLower) {
+						highlightedKey = highlightSubstring(key, arg, color.FgYellow)
+						matchesFound = true
+					}
+
+					if strings.Contains(strings.ToLower(valueStr), argLower) {
+						highlightedValue = highlightSubstring(valueStr, arg, color.FgYellow)
+						matchesFound = true
+					}
 				}
 			}
 		}
 
 		if matchesFound {
+			// Check for deprecated parameter only when it matches the search criteria
+			if exists && docParam.Deprecated && !includeDeprecated {
+				fmt.Printf("%s: This parameter is DEPRECATED. If you still need to view it, run: pelican config get %s --include-deprecated\n", key, key)
+				continue
+			}
+
+			if exists && docParam.Hidden && !includeHidden {
+				fmt.Printf("%s: This parameter is HIDDEN. If you still need to view it, run: pelican config get %s --include-hidden\n", key, key)
+				continue
+			}
+
 			matches = append(matches, Match{
 				OriginalKey:      key,
 				HighlightedKey:   highlightedKey,
@@ -125,13 +150,42 @@ func configGet(cmd *cobra.Command, args []string) {
 
 	for _, match := range matches {
 		fmt.Printf("%s: %s\n", match.HighlightedKey, match.HighlightedValue)
+		if verbose {
+			if src, ok := config.GetSourceTracker().Get(strings.ToLower(match.OriginalKey)); ok {
+				switch src.Type {
+				case config.SourceConfigFile:
+					fmt.Printf("    # source: %s\n", src.Detail)
+				case config.SourceEnvVar:
+					fmt.Printf("    # source: env %s\n", src.Detail)
+				case config.SourceWebConfig:
+					fmt.Printf("    # source: web-config %s\n", src.Detail)
+				case config.SourceDefault:
+					fmt.Printf("    # source: default\n")
+				case config.SourceDynamic:
+					fmt.Printf("    # source: dynamic\n")
+				default:
+					fmt.Printf("    # source: %s\n", src.Type)
+				}
+			} else {
+				// Every key flattened from the config struct should resolve to a
+				// source (RecordDefaultKeys tags every viper key at least
+				// "default"). If we ever land here, the key space the tracker
+				// records has drifted from what's printed, so surface it as
+				// "unknown" rather than silently omitting the line or guessing
+				// "default" — we don't actually know the provenance.
+				fmt.Printf("    # source: unknown (this probably indicates a bug)\n")
+			}
+		}
 	}
+
+	// Add an eye break before any other logs are printed.
+	fmt.Println()
 }
 
 // flattenConfig recursively flattens the config structure into a map[string]string.
 func flattenConfig(config interface{}, parentKey string, result map[string]string) {
 	v := reflect.ValueOf(config)
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 
@@ -151,7 +205,7 @@ func flattenConfig(config interface{}, parentKey string, result map[string]strin
 		switch fieldValue.Kind() {
 		case reflect.Struct:
 			flattenConfig(fieldValue.Interface(), key, result)
-		case reflect.Ptr:
+		case reflect.Pointer:
 			if !fieldValue.IsNil() {
 				flattenConfig(fieldValue.Interface(), key, result)
 			}

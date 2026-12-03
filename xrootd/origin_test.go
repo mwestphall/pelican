@@ -2,7 +2,7 @@
 
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -54,6 +54,38 @@ var (
 	multiExportOriginConfig string
 )
 
+func ensureXrdS3PluginAvailable(t *testing.T) {
+	searchPaths := []string{
+		"/usr/lib",
+		"/usr/lib64",
+		"/usr/local/lib",
+		"/opt/homebrew/lib",
+	}
+
+	appendEnvPaths := func(env string) {
+		for _, path := range strings.Split(os.Getenv(env), ":") {
+			if path != "" {
+				searchPaths = append(searchPaths, path)
+			}
+		}
+	}
+
+	appendEnvPaths("XRD_PLUGINPATH")
+	appendEnvPaths("LD_LIBRARY_PATH")
+	appendEnvPaths("DYLD_LIBRARY_PATH")
+
+	pluginNames := []string{"libXrdS3.so", "libXrdS3-5.so", "libXrdS3-6.so", "libXrdS3.dylib", "libXrdS3-5.dylib", "libXrdS3-6.dylib"}
+	for _, dir := range searchPaths {
+		for _, name := range pluginNames {
+			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				return
+			}
+		}
+	}
+
+	t.Skip("Skipping: XRootD S3 plugin not found on this system")
+}
+
 func originMockup(ctx context.Context, egrp *errgroup.Group, t *testing.T) context.CancelFunc {
 	originServer := &origin.OriginServer{}
 
@@ -67,15 +99,16 @@ func originMockup(ctx context.Context, egrp *errgroup.Group, t *testing.T) conte
 	err = os.Chmod(tmpPath, permissions)
 	require.NoError(t, err)
 
-	viper.Set("ConfigDir", tmpPath)
-	viper.Set("Origin.RunLocation", filepath.Join(tmpPath, "xorigin"))
+	require.NoError(t, param.ConfigBase.Set(tmpPath))
+	require.NoError(t, param.Origin_RunLocation.Set(filepath.Join(tmpPath, "xorigin")))
 	t.Cleanup(func() {
 		os.RemoveAll(tmpPath)
 	})
 
+	test_utils.MockFederationRoot(t, nil, nil)
+
 	// Increase the log level; otherwise, its difficult to debug failures
-	viper.Set("Logging.Level", "Debug")
-	config.InitConfig()
+	require.NoError(t, param.Logging_Level.Set("Debug"))
 	err = config.InitServer(ctx, server_structs.OriginType)
 	require.NoError(t, err)
 
@@ -106,6 +139,8 @@ func originMockup(ctx context.Context, egrp *errgroup.Group, t *testing.T) conte
 		}
 	}()
 	config.UpdateConfigFromListener(ln)
+	// Clear cached issuer URL so it gets recalculated with the actual port
+	require.NoError(t, param.Server_IssuerUrl.Set(""))
 
 	err = CheckXrootdEnv(originServer)
 	require.NoError(t, err)
@@ -120,10 +155,10 @@ func originMockup(ctx context.Context, egrp *errgroup.Group, t *testing.T) conte
 	require.NoError(t, err)
 
 	portStartCallback := func(port int) {
-		viper.Set("Origin.Port", port)
+		require.NoError(t, param.Origin_Port.Set(port))
 		if originUrl, err := url.Parse(param.Origin_Url.GetString()); err == nil {
 			originUrl.Host = originUrl.Hostname() + ":" + strconv.Itoa(port)
-			viper.Set("Origin.Url", originUrl.String())
+			require.NoError(t, param.Origin_Url.Set(originUrl.String()))
 			log.Debugln("Resetting Origin.Url to", originUrl.String())
 		}
 		log.Infoln("Origin startup complete on port", port)
@@ -148,6 +183,7 @@ func originMockup(ctx context.Context, egrp *errgroup.Group, t *testing.T) conte
 }
 
 func TestOrigin(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
@@ -156,17 +192,18 @@ func TestOrigin(t *testing.T) {
 
 	defer server_utils.ResetTestState()
 
-	viper.Set("Origin.StoragePrefix", t.TempDir())
-	viper.Set("Origin.FederationPrefix", "/test")
-	viper.Set("Origin.StorageType", "posix")
+	// Create temp dir with 0777 permissions so XRootD daemon user can write
+	require.NoError(t, param.Origin_StoragePrefix.Set(test_utils.GetTmpStoragePrefixDir(t)))
+	require.NoError(t, param.Origin_FederationPrefix.Set("/test"))
+	require.NoError(t, param.Origin_StorageType.Set("posix"))
 	// Disable functionality we're not using (and is difficult to make work on Mac)
-	viper.Set("Origin.EnableCmsd", false)
-	viper.Set("Origin.EnableMacaroons", false)
-	viper.Set("Origin.EnableVoms", false)
-	viper.Set("Origin.Port", 0)
-	viper.Set("Server.WebPort", 0)
-	viper.Set("TLSSkipVerify", true)
-	viper.Set("Logging.Origin.Scitokens", "debug")
+	require.NoError(t, param.Origin_EnableCmsd.Set(false))
+	require.NoError(t, param.Origin_EnableMacaroons.Set(false))
+	require.NoError(t, param.Origin_EnableVoms.Set(false))
+	require.NoError(t, param.Origin_Port.Set(0))
+	require.NoError(t, param.Server_WebPort.Set(0))
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+	require.NoError(t, param.Logging_Origin_Scitokens.Set("debug"))
 
 	mockupCancel := originMockup(ctx, egrp, t)
 	defer mockupCancel()
@@ -180,12 +217,13 @@ func TestOrigin(t *testing.T) {
 	issuerUrl, err := config.GetServerIssuerURL()
 	require.NoError(t, err)
 
-	ok, err := fileTests.RunTests(ctx, param.Origin_Url.GetString(), config.GetServerAudience(), issuerUrl, server_utils.ServerSelfTest)
+	ok, err := fileTests.RunTests(ctx, param.Origin_Url.GetString(), param.Origin_TokenAudience.GetString(), issuerUrl, server_utils.ServerSelfTest)
 	require.NoError(t, err)
 	require.True(t, ok)
 }
 
 func TestMultiExportOrigin(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
@@ -198,21 +236,44 @@ func TestMultiExportOrigin(t *testing.T) {
 	err := viper.ReadConfig(strings.NewReader(multiExportOriginConfig))
 	require.NoError(t, err, "error reading config")
 
-	exports, err := server_utils.GetOriginExports()
-	require.NoError(t, err)
-	require.Len(t, exports, 2)
-	// Override the object store prefix to a temp directory
-	exports[0].StoragePrefix = t.TempDir()
-	exports[1].StoragePrefix = t.TempDir()
+	// Replace storage prefixes with temp directories that have proper permissions
+	// for the daemon user (xrootd) before calling GetOriginExports()
+	exports := viper.Get(param.Origin_Exports.GetName()).([]interface{})
+	for _, export := range exports {
+		exportMap := export.(map[string]interface{})
+		for k, v := range exportMap {
+			if v == "/<WILL BE REPLACED IN TEST>" {
+				exportMap[k] = test_utils.GetTmpStoragePrefixDir(t)
+			}
+		}
+	}
+	require.NoError(t, param.SetRaw(param.Origin_Exports.GetName(), exports))
 
-	// Disable functionality we're not using (and is difficult to make work on Mac)
-	viper.Set("Origin.EnableCmsd", false)
-	viper.Set("Origin.EnableMacaroons", false)
-	viper.Set("Origin.EnableVoms", false)
-	viper.Set("Origin.Port", 0)
-	viper.Set("Server.WebPort", 0)
-	viper.Set("TLSSkipVerify", true)
-	viper.Set("Logging.Origin.Scitokens", "debug")
+	// Get available, unique ports and pre-allocate for xrootd startup.
+	ports, err := test_utils.GetUniqueAvailablePorts(2)
+	require.NoError(t, err)
+	require.Len(t, ports, 2)
+
+	// Disable functionality we're not using for the tests
+	require.NoError(t, param.Origin_EnableCmsd.Set(false))
+	require.NoError(t, param.Origin_EnableVoms.Set(false))
+	require.NoError(t, param.Origin_Port.Set(0))
+	require.NoError(t, param.Server_WebPort.Set(0))
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+	require.NoError(t, param.Logging_Origin_Scitokens.Set("debug"))
+
+	test_utils.MockFederationRoot(t, nil, nil)
+
+	// Initialize the origin before getting origin exports
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+	err = config.InitServer(ctx, server_structs.OriginType)
+	require.NoError(t, err)
+
+	originExports, err := server_utils.GetOriginExports()
+	require.NoError(t, err)
+	require.Len(t, originExports, 2)
+
+	// No need to override StoragePrefix directly; object store prefix was set via exportMap update above
 
 	mockupCancel := originMockup(ctx, egrp, t)
 	defer mockupCancel()
@@ -226,41 +287,46 @@ func TestMultiExportOrigin(t *testing.T) {
 	issuerUrl, err := config.GetServerIssuerURL()
 	require.NoError(t, err)
 
-	ok, err := fileTests.RunTests(ctx, param.Origin_Url.GetString(), config.GetServerAudience(), issuerUrl, server_utils.ServerSelfTest)
+	ok, err := fileTests.RunTests(ctx, param.Origin_Url.GetString(), param.Origin_TokenAudience.GetString(), issuerUrl, server_utils.ServerSelfTest)
 	require.NoError(t, err)
 	require.True(t, ok)
 }
 
+func mockupS3Origin(ctx context.Context, egrp *errgroup.Group, t *testing.T, federationPrefix, bucketName, urlStyle string) context.CancelFunc {
+	regionName := "us-east-1"
+	serviceUrl := "https://s3.amazonaws.com"
+	require.NoError(t, param.Origin_FederationPrefix.Set(federationPrefix))
+	require.NoError(t, param.Origin_S3Bucket.Set(bucketName))
+	require.NoError(t, param.Origin_S3Region.Set(regionName))
+	require.NoError(t, param.Origin_S3ServiceUrl.Set(serviceUrl))
+	require.NoError(t, param.Origin_S3UrlStyle.Set(urlStyle))
+	require.NoError(t, param.Origin_StorageType.Set("s3"))
+	require.NoError(t, param.Origin_EnablePublicReads.Set(true))
+
+	// Disable functionality we're not using (and is difficult to make work on Mac)
+	require.NoError(t, param.Origin_EnableCmsd.Set(false))
+	require.NoError(t, param.Origin_EnableMacaroons.Set(false))
+	require.NoError(t, param.Origin_EnableVoms.Set(false))
+	require.NoError(t, param.Origin_SelfTest.Set(false))
+	require.NoError(t, param.Origin_Port.Set(0))
+	require.NoError(t, param.Server_WebPort.Set(0))
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+
+	return originMockup(ctx, egrp, t)
+}
+
 func runS3Test(t *testing.T, bucketName, urlStyle, objectName string) {
+	ensureXrdS3PluginAvailable(t)
+
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
-
 	server_utils.ResetTestState()
-
 	defer server_utils.ResetTestState()
 
 	federationPrefix := "/test"
-	regionName := "us-east-1"
-	serviceUrl := "https://s3.amazonaws.com"
-	viper.Set("Origin.FederationPrefix", federationPrefix)
-	viper.Set("Origin.S3Bucket", bucketName)
-	viper.Set("Origin.S3Region", regionName)
-	viper.Set("Origin.S3ServiceUrl", serviceUrl)
-	viper.Set("Origin.S3UrlStyle", urlStyle)
-	viper.Set("Origin.StorageType", "s3")
-	viper.Set("Origin.EnablePublicReads", true)
 
-	// Disable functionality we're not using (and is difficult to make work on Mac)
-	viper.Set("Origin.EnableCmsd", false)
-	viper.Set("Origin.EnableMacaroons", false)
-	viper.Set("Origin.EnableVoms", false)
-	viper.Set("Origin.SelfTest", false)
-	viper.Set("Origin.Port", 0)
-	viper.Set("Server.WebPort", 0)
-	viper.Set("TLSSkipVerify", true)
-
-	mockupCancel := originMockup(ctx, egrp, t)
+	mockupCancel := mockupS3Origin(ctx, egrp, t, federationPrefix, bucketName, urlStyle)
 	defer mockupCancel()
 
 	originEndpoint := param.Origin_Url.GetString()
@@ -292,6 +358,7 @@ func runS3Test(t *testing.T, bucketName, urlStyle, objectName string) {
 }
 
 func TestS3OriginConfig(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	t.Run("S3OriginPathBucket", func(t *testing.T) {
 		runS3Test(t, "noaa-wod-pds", "path", "MD5SUMS")
 	})
@@ -302,5 +369,154 @@ func TestS3OriginConfig(t *testing.T) {
 
 	t.Run("S3OriginNoBucket", func(t *testing.T) {
 		runS3Test(t, "", "path", "noaa-wod-pds/MD5SUMS")
+	})
+}
+
+func TestS3OriginWithSentinel(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	ensureXrdS3PluginAvailable(t)
+	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
+	defer func() { require.NoError(t, egrp.Wait()) }()
+	defer cancel()
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	federationPrefix := "/test"
+	bucketName := "noaa-wod-pds"
+
+	mockupCancel := mockupS3Origin(ctx, egrp, t, federationPrefix, bucketName, "path")
+	defer mockupCancel()
+
+	mockExportValidStn := server_utils.OriginExport{
+		StoragePrefix:    viper.GetString(param.Origin_StoragePrefix.GetName()),
+		FederationPrefix: viper.GetString(param.Origin_FederationPrefix.GetName()),
+		Capabilities:     server_structs.Capabilities{Reads: true},
+		SentinelLocation: "MD5SUMS",
+	}
+
+	originEndpoint := param.Origin_Url.GetString()
+	// At this point, a 403 means the server is running, which means its ready to grab objects from
+	err := server_utils.WaitUntilWorking(ctx, "GET", originEndpoint, "xrootd", 403, true)
+	if err != nil {
+		t.Fatalf("Unsuccessful test: Server encountered an error: %v", err)
+	}
+
+	// mock export with no sentinel
+	mockExportNoStn := server_utils.OriginExport{
+		StoragePrefix:    viper.GetString(param.Origin_StoragePrefix.GetName()),
+		FederationPrefix: viper.GetString(param.Origin_FederationPrefix.GetName()),
+		Capabilities:     server_structs.Capabilities{Reads: true},
+	}
+
+	// mock export with an invalid sentinel
+	mockExportInvalidStn := server_utils.OriginExport{
+		StoragePrefix:    viper.GetString(param.Origin_StoragePrefix.GetName()),
+		FederationPrefix: viper.GetString(param.Origin_FederationPrefix.GetName()),
+		Capabilities:     server_structs.Capabilities{Reads: true},
+		SentinelLocation: "MD5SUMS_dne",
+	}
+
+	t.Run("valid-sentinel-return-ok", func(t *testing.T) {
+		ok, err := server_utils.CheckOriginSentinelLocations([]server_utils.OriginExport{mockExportValidStn})
+		require.NoError(t, err)
+		require.True(t, ok)
+	})
+	t.Run("empty-sentinel-return-ok", func(t *testing.T) {
+		ok, err := server_utils.CheckOriginSentinelLocations([]server_utils.OriginExport{mockExportNoStn})
+		require.NoError(t, err)
+		require.True(t, ok)
+	})
+
+	t.Run("invalid-sentinel-return-error", func(t *testing.T) {
+		ok, err := server_utils.CheckOriginSentinelLocations([]server_utils.OriginExport{mockExportInvalidStn})
+		require.Error(t, err)
+		require.False(t, ok)
+	})
+}
+
+func TestPosixOriginWithSentinel(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
+	defer func() { require.NoError(t, egrp.Wait()) }()
+	defer cancel()
+
+	server_utils.ResetTestState()
+
+	defer server_utils.ResetTestState()
+
+	// Create a test temp dir, ensure it's readable and writable by XRootD daemon user
+	tmpPathPattern := "XRD-Tst_Orgn*"
+	tmpPath, err := os.MkdirTemp("", tmpPathPattern)
+	require.NoError(t, err)
+	err = os.Chmod(tmpPath, 0777) // 0777 to allow XRootD daemon user access
+	require.NoError(t, err)
+
+	require.NoError(t, param.Origin_StoragePrefix.Set(tmpPath))
+	require.NoError(t, param.Origin_FederationPrefix.Set("/test"))
+	require.NoError(t, param.Origin_StorageType.Set("posix"))
+	// Disable functionality we're not using (and is difficult to make work on Mac)
+	require.NoError(t, param.Origin_EnableCmsd.Set(false))
+	require.NoError(t, param.Origin_EnableMacaroons.Set(false))
+	require.NoError(t, param.Origin_EnableVoms.Set(false))
+	require.NoError(t, param.Origin_Port.Set(0))
+	require.NoError(t, param.Server_WebPort.Set(0))
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+	require.NoError(t, param.Logging_Origin_Scitokens.Set("trace"))
+
+	mockupCancel := originMockup(ctx, egrp, t)
+	defer mockupCancel()
+
+	// mock export with a valid sentinel
+	mockExportValidStn := server_utils.OriginExport{
+		StoragePrefix:    viper.GetString("Origin.StoragePrefix"),
+		FederationPrefix: viper.GetString("Origin.FederationPrefix"),
+		Capabilities:     server_structs.Capabilities{Reads: true},
+		SentinelLocation: "mock_sentinel",
+	}
+	// mock export with no sentinel
+	mockExportNoStn := server_utils.OriginExport{
+		StoragePrefix:    viper.GetString("Origin.StoragePrefix"),
+		FederationPrefix: viper.GetString("Origin.FederationPrefix"),
+		Capabilities:     server_structs.Capabilities{Reads: true},
+	}
+	// mock export with an invalid sentinel
+	mockExportInvalidStn := server_utils.OriginExport{
+		StoragePrefix:    viper.GetString("Origin.StoragePrefix"),
+		FederationPrefix: viper.GetString("Origin.FederationPrefix"),
+		Capabilities:     server_structs.Capabilities{Reads: true},
+		SentinelLocation: "sentinel_dne",
+	}
+
+	// Create a sentinel file, ensure it's readable by XRootD
+	tempStn := filepath.Join(mockExportValidStn.StoragePrefix, mockExportValidStn.SentinelLocation)
+	file, err := os.Create(tempStn)
+	require.NoError(t, err)
+	err = file.Close()
+	require.NoError(t, err)
+	err = os.Chmod(tempStn, 0755)
+	require.NoError(t, err)
+
+	err = server_utils.WaitUntilWorking(ctx, "GET", param.Origin_Url.GetString(), "xrootd", 403, false)
+	if err != nil {
+		t.Fatalf("Unsuccessful test: Server encountered an error: %v", err)
+	}
+	require.NoError(t, err)
+
+	t.Run("valid-sentinel-return-ok", func(t *testing.T) {
+		ok, err := server_utils.CheckOriginSentinelLocations([]server_utils.OriginExport{mockExportValidStn})
+		require.NoError(t, err)
+		require.True(t, ok)
+	})
+
+	t.Run("empty-sentinel-return-ok", func(t *testing.T) {
+		ok, err := server_utils.CheckOriginSentinelLocations([]server_utils.OriginExport{mockExportNoStn})
+		require.NoError(t, err)
+		require.True(t, ok)
+	})
+
+	t.Run("invalid-sentinel-return-error", func(t *testing.T) {
+		ok, err := server_utils.CheckOriginSentinelLocations([]server_utils.OriginExport{mockExportInvalidStn})
+		require.Error(t, err)
+		require.False(t, ok)
 	})
 }

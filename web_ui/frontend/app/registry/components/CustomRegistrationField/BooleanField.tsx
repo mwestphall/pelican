@@ -1,11 +1,5 @@
-import {
-  FormControl,
-  InputLabel,
-  MenuItem,
-  Select,
-  Checkbox,
-} from '@mui/material';
-import React, { ChangeEvent, ReactNode, SyntheticEvent, useMemo } from 'react';
+import { FormControl, InputLabel, MenuItem, Select } from '@mui/material';
+import React, { useMemo } from 'react';
 
 import { createId } from '@/components/configuration/util';
 import FormHelperText from '@mui/material/FormHelperText';
@@ -18,12 +12,13 @@ const BooleanField = ({
   required,
   description,
   value,
+  disabled,
 }: BaseCustomRegistrationFieldProps<boolean>) => {
   const id = useMemo(() => createId(name), [name]);
   const labelId = useMemo(() => `${id}-label`, [id]);
 
   return (
-    <FormControl fullWidth size={'small'}>
+    <FormControl fullWidth size={'small'} disabled={disabled}>
       <InputLabel id={labelId}>{displayed_name}</InputLabel>
       <Select
         size='small'

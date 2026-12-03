@@ -1,0 +1,52 @@
+---
+name: Run Tests (Linux) [on schedule]
+
+# The daily run covers the full test suite, including the tests that
+# every push skips with -short. The race detector runs separately, in
+# test-linux-weekly-race.yml, so that its known failures do not hide
+# regressions here.
+
+# On Linux, we run tests in a custom container image. For a scheduled
+# run, we have no choice but to use the most recent container image that
+# was built.
+
+on:
+  schedule:
+    - cron: "0 7 * * *"  # at 07:00 every day
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run-tests:
+    name: Test
+    uses: ./.github/workflows/test-linux.yml
+    with:
+      image: hub.opensciencegrid.org/pelican_platform/pelican-test:latest-itb
+      full_suite: true
+
+  analyze-runs:
+    name: Analyze Runs
+    if: ${{ !cancelled() }}
+    needs: [run-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # download_junit_artifacts.sh runs "gh run list" and "gh run download"
+      # over the previous runs of this workflow.
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Download artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/scripts/analyze-junit-results/download_junit_artifacts.sh "Run Tests (Linux) [on schedule]"
+
+      - name: Analyze test results
+        run: |
+          python3 .github/scripts/analyze-junit-results/analyze_junit_results.py
+          cat test-failure-analysis.md >> $GITHUB_STEP_SUMMARY

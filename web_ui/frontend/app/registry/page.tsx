@@ -18,35 +18,29 @@
 
 'use client';
 
-import {
-  Box,
-  Button,
-  Grid,
-  Typography,
-  Paper,
-  Alert,
-  Collapse,
-  IconButton,
-} from '@mui/material';
-import React, { useEffect, useMemo, useState, useContext } from 'react';
+import { Box, Grid, IconButton, Paper, Typography } from '@mui/material';
+import React, { useContext, useMemo } from 'react';
 
 import {
-  PendingCard,
   Card,
-  CardSkeleton,
   CreateNamespaceCard,
+  IncompleteCard,
   NamespaceCardList,
+  PendingCard,
 } from '@/components';
 import Link from 'next/link';
-import { RegistryNamespace, Alert as AlertType } from '@/index';
+import { RegistryNamespace } from '@/index';
 import { getUser } from '@/helpers/login';
 import { Add } from '@mui/icons-material';
 import useSWR from 'swr';
 import { CardProps } from '@/components/Namespace/Card';
+import { userOwnsNamespace } from '@/components/Namespace';
 import { PendingCardProps } from '@/components/Namespace/PendingCard';
+import { IncompleteCardProps } from '@/components/Namespace/IncompleteCard';
 import { AlertDispatchContext } from '@/components/AlertProvider';
 import { alertOnError } from '@/helpers/util';
 import { getExtendedNamespaces } from '@/helpers/get';
+import { NAMESPACE_KEY } from '@/helpers/api';
 
 export default function Home() {
   const dispatch = useContext(AlertDispatchContext);
@@ -54,7 +48,7 @@ export default function Home() {
   const { data, mutate: mutateNamespaces } = useSWR<
     { namespace: RegistryNamespace }[] | undefined
   >(
-    'getExtendedNamespaces',
+    NAMESPACE_KEY,
     () =>
       alertOnError(
         getExtendedNamespaces,
@@ -75,8 +69,14 @@ export default function Home() {
     return data?.filter(
       ({ namespace }) =>
         namespace.admin_metadata.status === 'Pending' &&
-        (user?.user == namespace.admin_metadata.user_id ||
-          user?.role == 'admin')
+        (userOwnsNamespace(user, namespace) || user?.role == 'admin')
+    );
+  }, [data, user]);
+  const incompleteData = useMemo(() => {
+    return data?.filter(
+      ({ namespace }) =>
+        namespace.admin_metadata.status === 'Incomplete' &&
+        (userOwnsNamespace(user, namespace) || user?.role == 'admin')
     );
   }, [data, user]);
   const approvedOriginData = useMemo(
@@ -110,9 +110,15 @@ export default function Home() {
   return (
     <Box width={'100%'}>
       <Grid container spacing={2}>
-        <Grid item xs={12} lg={8} justifyContent={'space-between'}>
+        <Grid
+          justifyContent={'space-between'}
+          size={{
+            xs: 12,
+            lg: 8,
+          }}
+        >
           {pendingData && pendingData.length > 0 && (
-            <Grid item xs={12}>
+            <Grid size={12}>
               <Paper
                 sx={{
                   p: 2,
@@ -145,6 +151,40 @@ export default function Home() {
             </Grid>
           )}
 
+          {incompleteData && incompleteData.length > 0 && (
+            <Grid size={12} mt={pendingData && pendingData.length > 0 ? 2 : 0}>
+              <Paper
+                sx={{
+                  p: 2,
+                  borderColor: 'warning.main',
+                  borderWidth: '3px',
+                  borderType: 'solid',
+                }}
+                elevation={3}
+              >
+                <Typography variant={'h5'} pb={2}>
+                  Incomplete Registrations
+                </Typography>
+                <Typography variant={'subtitle1'} pb={2}>
+                  {user !== undefined &&
+                    user?.role == 'admin' &&
+                    'Awaiting completion by their creators before they can be reviewed by you.'}
+                  {user !== undefined &&
+                    user?.role != 'admin' &&
+                    'Awaiting completion by their creators.'}
+                </Typography>
+                <NamespaceCardList<IncompleteCardProps>
+                  data={incompleteData}
+                  Card={IncompleteCard}
+                  cardProps={{
+                    authenticated: user,
+                    onUpdate: () => mutateNamespaces(),
+                  }}
+                />
+              </Paper>
+            </Grid>
+          )}
+
           <Typography variant={'h5'} py={2} pt={4}>
             Approved Registrations
           </Typography>
@@ -155,7 +195,7 @@ export default function Home() {
               'As an administrator, you can edit Approved Registrations by clicking the pencil button.'}
             {user !== undefined &&
               user?.role != 'admin' &&
-              'To edit an Approved Registration you own, please contact the registry administrators.'}
+              'You can edit the description, institution, and security contact of an Approved Registration you own by clicking the pencil button; other changes require a registry administrator.'}
           </Typography>
 
           <Typography variant={'h6'} py={2}>
@@ -244,7 +284,12 @@ export default function Home() {
               />
             )}
         </Grid>
-        <Grid item lg={6} xl={8}></Grid>
+        <Grid
+          size={{
+            lg: 6,
+            xl: 8,
+          }}
+        ></Grid>
       </Grid>
     </Box>
   );

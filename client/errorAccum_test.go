@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, University of Nebraska-Lincoln
+ * Copyright (C) 2026, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -19,11 +19,13 @@
 package client
 
 import (
+	"crypto/tls"
 	"errors"
-	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/pelicanplatform/pelican/error_codes"
 )
 
 // Make a mock net timeout error
@@ -53,23 +55,29 @@ func TestErrorAccum(t *testing.T) {
 func TestErrorsRetryableFalse(t *testing.T) {
 	te := NewTransferErrors()
 
-	// Case 2: cache with http
-	te.AddError(&SlowTransferError{})
-	te.AddError(&SlowTransferError{})
-	assert.True(t, te.AllErrorsRetryable(), "ErrorsRetryable should be true")
-	te.resetErrors()
-
-	te.AddError(&ConnectionSetupError{})
-	assert.True(t, te.AllErrorsRetryable(), "ErrorsRetryable should be true")
-	te.resetErrors()
-
 	// Now add a non-retryable error
 	te.AddError(errors.New("Non retryable error"))
 	assert.False(t, te.AllErrorsRetryable(), "ErrorsRetryable should be false")
 	te.resetErrors()
 
-	te.AddError(&dirListingNotSupportedError{})
-	assert.False(t, te.AllErrorsRetryable(), "ErrorsRetryable should be false")
+	// Test wrapped dirListingNotSupportedError (all dirListingNotSupportedErrors are wrapped in production)
+	listingErr := &dirListingNotSupportedError{
+		Err: errors.New("405: object listings are not supported by the discovered origin"),
+	}
+	te.AddError(error_codes.NewSpecificationError(listingErr))
+	assert.False(t, te.AllErrorsRetryable(), "Wrapped dirListingNotSupportedError should not be retryable")
+	te.resetErrors()
+
+	// Test PermissionDeniedError with valid token that was rejected (not retryable)
+	pdeValidButRejected := &PermissionDeniedError{expired: false}
+	te.AddError(error_codes.NewAuthorizationError(pdeValidButRejected))
+	assert.False(t, te.AllErrorsRetryable(), "PermissionDeniedError with valid but rejected token should not be retryable")
+	te.resetErrors()
+
+	// Test PermissionDeniedError with no token sent (not retryable via this path - noToken=false, expired=false)
+	pdeNoTokenFalse := &PermissionDeniedError{noToken: false}
+	te.AddError(error_codes.NewAuthorizationError(pdeNoTokenFalse))
+	assert.False(t, te.AllErrorsRetryable(), "PermissionDeniedError with noToken=false should not be retryable")
 	te.resetErrors()
 
 }
@@ -78,25 +86,68 @@ func TestErrorsRetryableFalse(t *testing.T) {
 func TestErrorsRetryableTrue(t *testing.T) {
 	te := NewTransferErrors()
 
-	// Try with a retryable error nested error
-	te.AddError(&url.Error{Err: &SlowTransferError{}})
-	assert.True(t, te.AllErrorsRetryable(), "ErrorsRetryable should be true")
+	// Test wrapped errors (these are always wrapped in production)
+	te.AddError(error_codes.NewTransfer_SlowTransferError(&SlowTransferError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped SlowTransferError should be retryable")
 	te.resetErrors()
 
-	te.AddError(&ConnectionSetupError{})
-	assert.True(t, te.AllErrorsRetryable(), "ErrorsRetryable should be true")
+	te.AddError(error_codes.NewTransfer_HeaderTimeoutError(&HeaderTimeoutError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped HeaderTimeoutError should be retryable")
 	te.resetErrors()
 
-	te.AddError(&StoppedTransferError{})
-	assert.True(t, te.AllErrorsRetryable(), "ErrorsRetryable should be true")
+	te.AddError(error_codes.NewTransfer_StoppedTransferError(&StoppedTransferError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped StoppedTransferError should be retryable")
 	te.resetErrors()
 
-	te.AddError(&allocateMemoryError{})
-	assert.True(t, te.AllErrorsRetryable(), "ErrorsRetryable should be true")
+	te.AddError(error_codes.NewTransferError(&UnexpectedEOFError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped UnexpectedEOFError should be retryable")
+	te.resetErrors()
+
+	// Test PermissionDeniedError with expired token (retryable - will get new token)
+	pdeExpired := &PermissionDeniedError{expired: true}
+	te.AddError(error_codes.NewAuthorizationError(pdeExpired))
+	assert.True(t, te.AllErrorsRetryable(), "PermissionDeniedError with expired token should be retryable")
+	te.resetErrors()
+
+	// Test PermissionDeniedError with no token sent (retryable)
+	pdeNoToken := &PermissionDeniedError{noToken: true}
+	te.AddError(error_codes.NewAuthorizationError(pdeNoToken))
+	assert.True(t, te.AllErrorsRetryable(), "PermissionDeniedError with no token sent should be retryable")
+	te.resetErrors()
+
+	// Test wrapped ConnectionSetupError (all ConnectionSetupErrors are wrapped in production)
+	te.AddError(error_codes.NewContact_ConnectionSetupError(&ConnectionSetupError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped ConnectionSetupError should be retryable")
+	te.resetErrors()
+
+	te.AddError(error_codes.NewContact_ConnectionSetupError(&ConnectionSetupError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped ConnectionSetupError should be retryable")
+	te.resetErrors()
+
+	// Test wrapped allocateMemoryError (all allocateMemoryErrors are wrapped in production)
+	te.AddError(error_codes.NewTransferError(&allocateMemoryError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped allocateMemoryError should be retryable")
+	te.resetErrors()
+
+	// Test wrapped NetworkResetError (all NetworkResetErrors are wrapped in production)
+	te.AddError(error_codes.NewContact_ConnectionResetError(&NetworkResetError{}))
+	assert.True(t, te.AllErrorsRetryable(), "Wrapped NetworkResetError should be retryable")
 	te.resetErrors()
 
 	te.AddError(&timeoutError{msg: "test timeout error"})
 	assert.True(t, te.AllErrorsRetryable(), "ErrorsRetryable should be true")
+	te.resetErrors()
+
+	// Test tls.AlertError - direct (not wrapped)
+	alertErr := tls.AlertError(42) // 42 = bad_certificate alert
+	te.AddError(alertErr)
+	assert.True(t, te.AllErrorsRetryable(), "tls.AlertError should be retryable")
+	te.resetErrors()
+
+	// Test tls.AlertError wrapped in ConnectionSetupError (production scenario)
+	cse := &ConnectionSetupError{Err: alertErr}
+	te.AddError(cse)
+	assert.True(t, te.AllErrorsRetryable(), "ConnectionSetupError containing tls.AlertError should be retryable")
 	te.resetErrors()
 
 }

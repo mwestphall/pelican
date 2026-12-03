@@ -28,9 +28,11 @@ import AuthenticatedContent from '@/components/layout/AuthenticatedContent';
 import { PaddedContent } from '@/components/layout';
 import { DirectorNamespace, ServerGeneral } from '@/types';
 import { NamespaceCardList } from './components/NamespaceCardList';
-import { getDirectorServers, getDirectorNamespaces } from '@/helpers/get';
+import { getDirectorNamespaces, getDirectorServers } from '@/helpers/get';
 import { alertOnError } from '@/helpers/util';
 import { AlertDispatchContext } from '@/components/AlertProvider';
+import GeoIpErrorDisplay from '@/components/GeoIpErrorDisplay';
+import MetadataDiscrepancyAlert from '@/components/MetadataDiscrepancyAlert';
 
 export default function Page() {
   const dispatch = useContext(AlertDispatchContext);
@@ -50,7 +52,7 @@ export default function Page() {
     async () =>
       await alertOnError(
         getDirectorNamespaces,
-        'Faild to fetch Namespaces',
+        'Failed to fetch Namespaces',
         dispatch
       )
   );
@@ -70,8 +72,17 @@ export default function Page() {
   return (
     <PaddedContent>
       <Box width={'100%'}>
+        <AuthenticatedContent allowedRoles={['admin']}>
+          <MetadataDiscrepancyAlert />
+        </AuthenticatedContent>
         <Grid container spacing={2}>
-          <Grid item xs={12} lg={8} xl={6}>
+          <Grid
+            size={{
+              xs: 12,
+              lg: 8,
+              xl: 6,
+            }}
+          >
             <Typography variant={'h4'} pb={2}>
               Origins
             </Typography>
@@ -88,7 +99,13 @@ export default function Page() {
               </Box>
             )}
           </Grid>
-          <Grid item xs={12} lg={8} xl={6}>
+          <Grid
+            size={{
+              xs: 12,
+              lg: 8,
+              xl: 6,
+            }}
+          >
             <Typography variant={'h4'} pb={2}>
               Caches
             </Typography>
@@ -105,7 +122,13 @@ export default function Page() {
               </Box>
             )}
           </Grid>
-          <Grid item xs={12} lg={8} xl={6}>
+          <Grid
+            size={{
+              xs: 12,
+              lg: 8,
+              xl: 6,
+            }}
+          >
             <Typography variant={'h4'} pb={2}>
               Namespaces
             </Typography>
@@ -123,7 +146,24 @@ export default function Page() {
               </Box>
             )}
           </Grid>
-          <Grid item xs={12} lg={8} xl={6}>
+          <Grid
+            size={{
+              xs: 12,
+              lg: 8,
+              xl: 6,
+            }}
+          >
+            <AuthenticatedContent allowedRoles={['admin']}>
+              <GeoIpErrorDisplay />
+            </AuthenticatedContent>
+          </Grid>
+          <Grid
+            size={{
+              xs: 12,
+              lg: 8,
+              xl: 6,
+            }}
+          >
             <AuthenticatedContent>
               <FederationOverview />
             </AuthenticatedContent>

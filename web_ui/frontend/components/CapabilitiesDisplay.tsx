@@ -48,21 +48,37 @@ export const CapabilitiesChip = ({
   return (
     <Box
       sx={{
-        borderRadius: 1,
-        display: 'flex',
-        justifyContent: 'space-between',
-        py: 0.4,
-        px: 1,
-        mb: 0.2,
+        ...CapabilityChipStyle,
         backgroundColor: isActive ? green[300] : grey[100],
         color: isActive ? 'black' : grey[700],
-        border: '1px 1px solid black',
+        overflow: 'hidden',
       }}
     >
-      <Typography variant={'body2'}>{name}</Typography>
+      <Typography variant={'body2'}>
+        {CAPABILITY_LABEL_MAP[name] || name}
+      </Typography>
       <Box display={'flex'}>
         {value ? <Check fontSize='small' /> : <Clear fontSize='small' />}
       </Box>
     </Box>
   );
+};
+
+export const CapabilityChipStyle = {
+  borderRadius: 1,
+  display: 'flex',
+  justifyContent: 'space-between',
+  py: 0.4,
+  px: 1,
+  mb: 0.2,
+  border: '1px 1px solid black',
+  backgroundColor: green[300],
+};
+
+const CAPABILITY_LABEL_MAP: Record<string, string> = {
+  PublicRead: 'PublicReads',
+  Read: 'Reads',
+  Write: 'Writes',
+  Listing: 'Listings',
+  FallBackRead: 'DirectReads',
 };

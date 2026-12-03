@@ -16,11 +16,11 @@
  *
  ***************************************************************/
 
-import { Box } from '@mui/material';
+import { Main, PaddedContent } from '@/components/layout';
+import { Navigation } from '@/components/layout/Navigation';
 
 export const metadata = {
-  title: 'Pelican Configuration',
-  description: 'Software designed to make data distribution easy',
+  title: 'Configuration',
 };
 
 export default function RootLayout({
@@ -29,8 +29,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <Box display={'flex'} flexDirection={'row'}>
-      {children}
-    </Box>
+    <Navigation sharedPage={true}>
+      <Main>
+        <PaddedContent>{children}</PaddedContent>
+      </Main>
+    </Navigation>
   );
 }

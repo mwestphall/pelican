@@ -1,6 +1,35 @@
 dist/
 README.dev.md
 docs/parameters.json
+docs/error_codes.json
 web_ui/frontend/public/data/parameters.json
 local
 web_ui/frontend/app/api/docs/pelican-swagger.yaml
+.goreleaser.dev.yml
+.goreleaser.generated.yml
+.DS_Store
+.idea
+pelican.yaml
+oidc-client-id
+oidc-client-secret
+MaxMindKey
+.pnpm-store/
+
+# Various ways test binaries have almost been committed
+# from top-level directories to the code base via `git -A`.
+e2e_fed_tests.test
+*.test
+/client.test
+/pelican
+
+# Used to drop files into the context of the project
+/reference/
+
+# Compiled scope generator binary (source is generate/scope_generator.go)
+/generate/generate
+
+# Compiled sample metadata receiver binary (source is
+# cmd/sample_metadata_server/main.go). Built by the integration test and by
+# `go build ./cmd/sample_metadata_server`.
+/sample_metadata_server
+/cmd/sample_metadata_server/sample_metadata_server

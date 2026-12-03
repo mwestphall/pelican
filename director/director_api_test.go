@@ -30,28 +30,12 @@ import (
 	"github.com/pelicanplatform/pelican/server_structs"
 )
 
-var mockOriginServerAd server_structs.ServerAd = server_structs.ServerAd{
-	Name:      "test-origin-server",
-	URL:       url.URL{Host: "origin.com", Scheme: "https"},
-	Type:      server_structs.OriginType.String(),
-	Latitude:  123.05,
-	Longitude: 456.78,
-}
-
-var mockCacheServerAd server_structs.ServerAd = server_structs.ServerAd{
-	Name:      "test-cache-server",
-	URL:       url.URL{Host: "cache.com", Scheme: "https"},
-	Type:      server_structs.CacheType.String(),
-	Latitude:  45.67,
-	Longitude: 123.05,
-}
-
 const mockPathPreix string = "/foo/bar/"
 
-func mockNamespaceAds(size int, serverPrefix string) []server_structs.NamespaceAdV2 {
-	namespaceAds := make([]server_structs.NamespaceAdV2, size)
+func mockNamespaceAds(size int, serverPrefix string) []server_structs.NamespaceAd {
+	namespaceAds := make([]server_structs.NamespaceAd, size)
 	for i := 0; i < size; i++ {
-		namespaceAds[i] = server_structs.NamespaceAdV2{
+		namespaceAds[i] = server_structs.NamespaceAd{
 			Caps: server_structs.Capabilities{
 				PublicReads: false,
 			},
@@ -69,7 +53,7 @@ func mockNamespaceAds(size int, serverPrefix string) []server_structs.NamespaceA
 	return namespaceAds
 }
 
-func namespaceAdContainsPath(ns []server_structs.NamespaceAdV2, path string) bool {
+func namespaceAdContainsPath(ns []server_structs.NamespaceAd, path string) bool {
 	for _, v := range ns {
 		if v.Path == path {
 			return true
@@ -82,6 +66,22 @@ func TestListNamespaces(t *testing.T) {
 	setup := func() {
 		serverAds.DeleteAll()
 	}
+
+	mockOriginServerAd := server_structs.ServerAd{
+		URL:       url.URL{Host: "origin.com", Scheme: "https"},
+		Type:      server_structs.OriginType.String(),
+		Latitude:  123.05,
+		Longitude: 456.78,
+	}
+	mockOriginServerAd.Initialize("test-origin-server")
+
+	mockCacheServerAd := server_structs.ServerAd{
+		URL:       url.URL{Host: "cache.com", Scheme: "https"},
+		Type:      server_structs.CacheType.String(),
+		Latitude:  45.67,
+		Longitude: 123.05,
+	}
+	mockCacheServerAd.Initialize("test-cache-server")
 
 	t.Run("empty-entry", func(t *testing.T) {
 		setup()
@@ -150,6 +150,22 @@ func TestListNamespaces(t *testing.T) {
 
 func TestListServerAds(t *testing.T) {
 
+	mockOriginServerAd := server_structs.ServerAd{
+		URL:       url.URL{Host: "origin.com", Scheme: "https"},
+		Type:      server_structs.OriginType.String(),
+		Latitude:  123.05,
+		Longitude: 456.78,
+	}
+	mockOriginServerAd.Initialize("test-origin-server")
+
+	mockCacheServerAd := server_structs.ServerAd{
+		URL:       url.URL{Host: "cache.com", Scheme: "https"},
+		Type:      server_structs.CacheType.String(),
+		Latitude:  45.67,
+		Longitude: 123.05,
+	}
+	mockCacheServerAd.Initialize("test-cache-server")
+
 	t.Run("empty-cache", func(t *testing.T) {
 		func() {
 			serverAds.DeleteAll()
@@ -164,11 +180,11 @@ func TestListServerAds(t *testing.T) {
 		}()
 		mockOriginAd := server_structs.Advertisement{
 			ServerAd:     mockOriginServerAd,
-			NamespaceAds: []server_structs.NamespaceAdV2{},
+			NamespaceAds: []server_structs.NamespaceAd{},
 		}
 		mockCacheAd := server_structs.Advertisement{
 			ServerAd:     mockCacheServerAd,
-			NamespaceAds: []server_structs.NamespaceAdV2{},
+			NamespaceAds: []server_structs.NamespaceAd{},
 		}
 
 		serverAds.Set(mockOriginServerAd.URL.String(),
@@ -249,6 +265,48 @@ func TestCheckFilter(t *testing.T) {
 			assert.Equal(t, tc.filtered, getFilter)
 			assert.Equal(t, tc.ft, getType)
 
+			// getAdsForPath answers this question from a snapshot instead of
+			// re-locking per ad; the two must not be able to disagree.
+			snapFilter, snapType := getFilteredServersSnapshot().check(tc.serverToTest)
+			assert.Equal(t, getFilter, snapFilter, "snapshot disagreed with checkFilter")
+			assert.Equal(t, getType, snapType, "snapshot disagreed with checkFilter")
 		})
 	}
+}
+
+// getFilteredServersSnapshot must be a copy, not a view: getAdsForPath walks it
+// without the lock, so a concurrent writer editing the live map through the
+// returned value would be a data race and would change the answer mid-request.
+func TestFilteredServersSnapshotIsDetached(t *testing.T) {
+	filteredServersMutex.Lock()
+	tmpMap := filteredServers
+	filteredServers = map[string]filterType{"mock": permFiltered}
+	filteredServersMutex.Unlock()
+	defer func() {
+		filteredServersMutex.Lock()
+		filteredServers = tmpMap
+		filteredServersMutex.Unlock()
+	}()
+
+	snapshot := getFilteredServersSnapshot()
+	filtered, ft := snapshot.check("mock")
+	require.True(t, filtered)
+	require.Equal(t, permFiltered, ft)
+
+	// Mutating the live map must not reach a snapshot already handed out...
+	filteredServersMutex.Lock()
+	delete(filteredServers, "mock")
+	filteredServers["later"] = tempFiltered
+	filteredServersMutex.Unlock()
+
+	filtered, ft = snapshot.check("mock")
+	assert.True(t, filtered, "snapshot should still report the instant it was taken")
+	assert.Equal(t, permFiltered, ft)
+	laterFiltered, _ := snapshot.check("later")
+	assert.False(t, laterFiltered, "snapshot should not see entries added after it was taken")
+
+	// ...and writing through the snapshot must not reach the live map.
+	snapshot["injected"] = permFiltered
+	injected, _ := checkFilter("injected")
+	assert.False(t, injected, "the snapshot aliased the live filteredServers map")
 }

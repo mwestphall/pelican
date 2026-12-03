@@ -18,7 +18,7 @@
 
 'use client';
 
-import { Box, Grid, Typography, Alert, Collapse } from '@mui/material';
+import { Box, Grid, Typography } from '@mui/material';
 import React, { useContext, useMemo } from 'react';
 
 import { CardSkeleton } from '@/components/Namespace';
@@ -31,11 +31,12 @@ import DeniedCard from '@/components/Namespace/DeniedCard';
 import { getExtendedNamespaces } from '@/helpers/get';
 import { AlertDispatchContext } from '@/components/AlertProvider';
 import { alertOnError } from '@/helpers/util';
+import { NAMESPACE_KEY } from '@/helpers/api';
 
 export default function Home() {
   const dispatch = useContext(AlertDispatchContext);
 
-  const { data } = useSWR('getExtendedNamespaces', async () =>
+  const { data } = useSWR(NAMESPACE_KEY, async () =>
     alertOnError(getExtendedNamespaces, "Couldn't fetch namespaces", dispatch)
   );
   const { data: user, error } = useSWR('getUser', async () =>
@@ -53,10 +54,22 @@ export default function Home() {
   return (
     <Box width={'100%'}>
       <Grid container spacing={2}>
-        <Grid item xs={12} lg={6} xl={5}>
+        <Grid
+          size={{
+            xs: 12,
+            lg: 6,
+            xl: 5,
+          }}
+        >
           <Typography variant={'h4'}>Namespace Registry</Typography>
         </Grid>
-        <Grid item xs={12} lg={8} justifyContent={'space-between'}>
+        <Grid
+          justifyContent={'space-between'}
+          size={{
+            xs: 12,
+            lg: 8,
+          }}
+        >
           <AuthenticatedContent redirect={true}>
             <Typography variant={'h6'} py={2}>
               Denied Namespaces
@@ -72,7 +85,12 @@ export default function Home() {
             )}
           </AuthenticatedContent>
         </Grid>
-        <Grid item lg={6} xl={8}></Grid>
+        <Grid
+          size={{
+            lg: 6,
+            xl: 8,
+          }}
+        ></Grid>
       </Grid>
     </Box>
   );

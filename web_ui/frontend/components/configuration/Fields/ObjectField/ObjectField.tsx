@@ -1,24 +1,24 @@
-import React, { ReactElement, useCallback, useMemo } from 'react';
+import React, { useCallback, useMemo } from 'react';
 import {
   Box,
   Button,
-  IconButton,
-  Tooltip,
-  Typography,
-  Modal,
   Checkbox,
   FormControlLabel,
+  IconButton,
+  Modal,
+  Tooltip,
+  Typography,
 } from '@mui/material';
 import {
-  Edit,
   Add,
+  Delete,
+  Edit,
   KeyboardArrowDown,
   KeyboardArrowUp,
   KeyboardDoubleArrowDown,
-  Delete,
 } from '@mui/icons-material';
-import { ClickAwayListener } from '@mui/base';
-import { isEmpty, isEqual, merge } from 'lodash';
+import ClickAwayListener from '@mui/material/ClickAwayListener';
+import { isEmpty } from 'lodash';
 
 import ObjectModal from './ObjectModal';
 
@@ -36,9 +36,8 @@ const ListCard = ({ value, handleDelete, handleEdit }: ListCardProps) => {
     return data == 'true';
   })();
 
-  const setConfirmDelete = useCallback((value: boolean) => {
-    confirmDelete = value;
-    sessionStorage.setItem('confirmDelete', value.toString());
+  const setConfirmDelete = useCallback((confirm: boolean) => {
+    sessionStorage.setItem('confirmDelete', confirm.toString());
   }, []);
 
   return (
@@ -185,6 +184,8 @@ const ObjectCard = ({ name, updated, onClick }: ObjectCardProps) => {
           fontSize: '1.2rem',
           my: 'auto',
           ml: 1,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
         }}
       >
         {name}
@@ -234,7 +235,7 @@ export function ObjectField<T>({
   >('0px');
 
   // If the value is null lets set it to an empty list to make the objects more uniform
-  const validValue = value || [];
+  const validValue = useMemo(() => value || [], [value]);
 
   const handleChange = useCallback(
     (submittedValue: T) => {
@@ -259,14 +260,14 @@ export function ObjectField<T>({
       newValue = [...newValue, submittedValue];
       onChange(newValue);
     },
-    [validValue, onChange, editValue]
+    [validValue, onChange, editValue, keyGetter]
   );
 
   const sortedValue = useMemo(() => {
     const valueArray = structuredClone(validValue);
     valueArray.sort((a, b) => keyGetter(a).localeCompare(keyGetter(b)));
     return valueArray;
-  }, [validValue]);
+  }, [validValue, keyGetter]);
 
   return (
     <>

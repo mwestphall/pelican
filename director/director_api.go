@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2025, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -32,14 +32,14 @@ import (
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 // List all namespaces from origins registered at the director
-func listNamespacesFromOrigins() []server_structs.NamespaceAdV2 {
-	serverAdItems := serverAds.Items()
-	namespaces := make([]server_structs.NamespaceAdV2, 0, len(serverAdItems))
-	for _, item := range serverAdItems {
-		ad := item.Value()
+func listNamespacesFromOrigins() []server_structs.NamespaceAd {
+	ads := getServerAdsSnapshot()
+	namespaces := make([]server_structs.NamespaceAd, 0, len(ads))
+	for _, ad := range ads {
 		if ad.Type == server_structs.OriginType.String() {
 			namespaces = append(namespaces, ad.NamespaceAds...)
 		}
@@ -50,8 +50,7 @@ func listNamespacesFromOrigins() []server_structs.NamespaceAdV2 {
 // List all advertisements in the TTL cache that match the serverType array
 func listAdvertisement(serverTypes []server_structs.ServerType) []*server_structs.Advertisement {
 	ads := make([]*server_structs.Advertisement, 0)
-	for _, item := range serverAds.Items() {
-		ad := item.Value()
+	for _, ad := range getServerAdsSnapshot() {
 		for _, serverType := range serverTypes {
 			if ad.Type == serverType.String() {
 				ads = append(ads, ad)
@@ -61,32 +60,82 @@ func listAdvertisement(serverTypes []server_structs.ServerType) []*server_struct
 	return ads
 }
 
-// Check if a server is filtered from "production" servers by
-// checking if a serverName is in the filteredServers map
-func checkFilter(serverName string) (bool, filterType) {
-	filteredServersMutex.RLock()
-	defer filteredServersMutex.RUnlock()
-	log.Debugf("Checking for a downtime filter applied to server %s", serverName)
-	status, exists := filteredServers[serverName]
+// evalFilterStatus turns an entry read out of filteredServers into the
+// (filtered, why) answer callers want.  It is pure so that the same decision
+// can be made from a snapshot of the map as from the map itself, without
+// either copy of the switch drifting from the other.
+func evalFilterStatus(status filterType, exists bool) (bool, filterType) {
 	// No filter entry
 	if !exists {
 		return false, ""
-	} else {
-		// Has filter entry
-		switch status {
-		case permFiltered:
-			return true, permFiltered
-		case tempFiltered:
-			return true, tempFiltered
-		case topoFiltered:
-			return true, topoFiltered
-		case tempAllowed:
-			return false, tempAllowed
-		default:
-			log.Error("Unknown filterType: ", status)
-			return false, ""
-		}
 	}
+	// Has filter entry
+	switch status {
+	case permFiltered:
+		return true, permFiltered
+	case tempFiltered:
+		return true, tempFiltered
+	case topoFiltered:
+		return true, topoFiltered
+	case serverFiltered:
+		return true, serverFiltered
+	case shutdownFiltered:
+		return true, shutdownFiltered
+	case tempAllowed:
+		return false, tempAllowed
+	default:
+		log.Error("Unknown filterType: ", status)
+		return false, ""
+	}
+}
+
+// Check if a server is filtered from "production" servers by
+// checking if a serverName is in the filteredServers map
+//
+// Prefer getFilteredServersSnapshot when asking about more than one server at
+// a time: this takes filteredServersMutex on every call, and that mutex also
+// guards serverDowntimes, topologyDowntimes and federationDowntimes.
+func checkFilter(serverName string) (bool, filterType) {
+	filteredServersMutex.RLock()
+	defer filteredServersMutex.RUnlock()
+	status, exists := filteredServers[serverName]
+	return evalFilterStatus(status, exists)
+}
+
+// filteredServerSnapshot is a point-in-time copy of the filtered-server map,
+// answering the same question checkFilter does without re-taking the lock.
+type filteredServerSnapshot map[string]filterType
+
+// getFilteredServersSnapshot returns a point-in-time copy of the filtered-server
+// map.
+//
+// This is the same bargain getServerAdsSnapshot makes, for the same reason: a
+// caller that asks about every advertised server -- getAdsForPath does, on
+// every redirect -- would otherwise acquire filteredServersMutex once per ad,
+// and that mutex is shared with the three downtime maps, so the traffic lands
+// on bookkeeping that has nothing to do with the request.  The map holds only
+// servers that are disabled, so it is far smaller than the ad list it is
+// consulted for.
+//
+// A snapshot may go stale while the caller walks it.  So could the per-ad
+// lookups it replaces: each one answered for a different instant, and nothing
+// held them to a consistent view of the map.  One instant for the whole
+// request is the better of the two.
+func getFilteredServersSnapshot() filteredServerSnapshot {
+	filteredServersMutex.RLock()
+	defer filteredServersMutex.RUnlock()
+	snapshot := make(filteredServerSnapshot, len(filteredServers))
+	for name, status := range filteredServers {
+		snapshot[name] = status
+	}
+	return snapshot
+}
+
+// check reports whether serverName is filtered, and why, as of the instant the
+// snapshot was taken.
+func (s filteredServerSnapshot) check(serverName string) (bool, filterType) {
+	status, exists := s[serverName]
+	return evalFilterStatus(status, exists)
 }
 
 // Configure TTL caches to enable cache eviction and other additional cache events handling logic
@@ -96,6 +145,10 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 	// Start automatic expired item deletion
 	go serverAds.Start()
 	go namespaceKeys.Start()
+	go clientIpRandAssignmentCache.Start()
+	go clientIpGeoOverrideCache.Start()
+	go directorAds.Start()
+	go registeredNameCache.Start()
 
 	serverAds.OnEviction(func(ctx context.Context, er ttlcache.EvictionReason, i *ttlcache.Item[string, *server_structs.Advertisement]) {
 		serverAd := i.Value().ServerAd
@@ -114,6 +167,8 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 				}
 				delete(statUtils, serverUrl)
 				log.Debugf("Stat util for %s server %s is deleted.", string(serverAd.Type), serverAd.Name)
+				statUtil.ResultCache.DeleteAll()
+				statUtil.ResultCache.Stop()
 			} else {
 				log.Debugf("Stat util not found for %s server %s when evicting the serverAd", string(serverAd.Type), serverAd.Name)
 			}
@@ -148,6 +203,13 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 		}
 	})
 
+	directorAds.OnEviction(func(ctx context.Context, er ttlcache.EvictionReason, i *ttlcache.Item[string, *directorInfo]) {
+		info := i.Value()
+		if info.cancel != nil {
+			info.cancel()
+		}
+	})
+
 	// Put stop logic in a separate goroutine so that parent function is not blocking
 	egrp.Go(func() error {
 		<-ctx.Done()
@@ -156,6 +218,16 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 		serverAds.Stop()
 		namespaceKeys.DeleteAll()
 		namespaceKeys.Stop()
+		clientIpRandAssignmentCache.DeleteAll()
+		clientIpRandAssignmentCache.Stop()
+		clientIpGeoOverrideCache.DeleteAll()
+		clientIpGeoOverrideCache.Stop()
+		directorAdMutex.Lock()
+		directorAds.DeleteAll()
+		directorAds.Stop()
+		directorAdMutex.Unlock()
+		registeredNameCache.DeleteAll()
+		registeredNameCache.Stop()
 		log.Info("Director TTL cache eviction has been stopped")
 		return nil
 	})
@@ -192,7 +264,20 @@ func LaunchMapMetrics(ctx context.Context, egrp *errgroup.Group) {
 				// Maps
 				metrics.PelicanDirectorMapItemsTotal.WithLabelValues("filteredServers").Set(float64(len(filteredServers)))
 				metrics.PelicanDirectorMapItemsTotal.WithLabelValues("healthTestUtils").Set(float64(len(healthTestUtils)))
-				metrics.PelicanDirectorMapItemsTotal.WithLabelValues("originStatUtils").Set(float64(len(statUtils)))
+				statUtilsLen := 0
+				statUtilsEntries := 0
+				func() {
+					statUtilsMutex.RLock()
+					defer statUtilsMutex.RUnlock()
+					// Note we must call len(statUtils) with the read-lock held to ensure
+					// a consistent value.
+					statUtilsLen = len(statUtils)
+					for _, info := range statUtils {
+						statUtilsEntries += info.ResultCache.Len()
+					}
+				}()
+				metrics.PelicanDirectorMapItemsTotal.WithLabelValues("serverStatUtils").Set(float64(statUtilsLen))
+				metrics.PelicanDirectorMapItemsTotal.WithLabelValues("serverStatEntries").Set(float64(statUtilsEntries))
 			}
 		}
 	})
@@ -220,11 +305,35 @@ func hookServerAdsCache() {
 			"server_type":   string(serverAd.Type),
 			"from_topology": strconv.FormatBool(serverAd.FromTopology),
 		}).Dec()
+
+		// If the server has gone, it's safe to drop the cache.
+		serverUrl := ad.Key()
+		serverType := serverAd.Type
+		statUtilsMutex.Lock()
+		statUtilsEntry, ok := statUtils[ad.Key()]
+		if ok {
+			delete(statUtils, ad.Key())
+		}
+		statUtilsMutex.Unlock()
+		if ok {
+			// Since the `OnEviction` method is called with a mutex, launch the
+			// statUtils cleanup in a separate goroutine to avoid holding the mutex
+			// for longer than necessary
+			go func() {
+				// Note we don't call statUtilsEntry.Cancel() here; instead, let any running
+				// query go to completion to prevent disrupting any last-ditch stat's.
+				if err := statUtilsEntry.Errgroup.Wait(); err != nil {
+					log.Infoln("Error happened when stopping", serverType, serverUrl, "stat routines:", err)
+				}
+				statUtilsEntry.ResultCache.DeleteAll()
+				statUtilsEntry.ResultCache.Stop()
+			}()
+		}
 	})
 }
 
 // Populate internal filteredServers map using Director.FilteredServers param and director db
-func ConfigFilterdServers() {
+func ConfigFilteredServers() {
 	filteredServersMutex.Lock()
 	defer filteredServersMutex.Unlock()
 
@@ -234,23 +343,12 @@ func ConfigFilterdServers() {
 		}
 		log.Debugln("Loaded server downtime configuration from the Director.FilteredServers parameter:", filteredServers)
 	}
-
-	if param.Director_DbLocation.GetString() != "" {
-		persistedServerDowntimes, err := getAllServerDowntimes()
-		if err != nil {
-			log.Error("Failed to read persisted server downtimes from director db:", err)
-			return
-		}
-		for _, serverDowntime := range persistedServerDowntimes {
-			filteredServers[serverDowntime.Name] = serverDowntime.FilterType
-		}
-		log.Debugln("Loaded filtered servers config from director db:", filteredServers)
-		// if a filtered server config rule is set in both Director.FilteredServers param and director db, the latter one will eventually be used
-	}
 }
 
 // Start a goroutine to query director's Prometheus endpoint for origin/cache server I/O stats
-// and save the value to the corresponding serverAd
+// and save the value to the corresponding serverAd.
+// If ever we cannot determine the I/O stat, we set the IOLoad to -1 to indicate unknown state.
+// The IOLoad value is used by the director to determine the best server to route a client request to.
 func LaunchServerIOQuery(ctx context.Context, egrp *errgroup.Group) {
 	serverIOQueryLoop := func(ctx context.Context) error {
 		tick := time.NewTicker(15 * time.Second)
@@ -267,15 +365,23 @@ func LaunchServerIOQuery(ctx context.Context, egrp *errgroup.Group) {
 				// Query all the servers and filter them out later
 				// We are interested in the derivative/rate of the total server IO over the past 5min
 				query := `rate(xrootd_server_io_total{job="origin_cache_servers"}[5m])`
-				queryResult, err := queryPromtheus(ddlCtx, query, true)
-				if err != nil {
-					log.Debugf("Failed to update IO stat: querying Prometheus responded with an error: %v", err)
+				queryResult, err := server_utils.QueryMyPrometheus(ddlCtx, query)
+				if err != nil || queryResult.ResultType != "vector" {
+					// If the query failed or returned the wrong type, set IOLoad=-1 for all servers
+					for _, ad := range getServerAdsSnapshot() {
+						ad.SetIOLoad(-1)
+					}
+					if err != nil {
+						log.Debugf("Failed to update IO stat: querying Prometheus responded with an error: %v", err)
+					} else {
+						log.Debugf("Failed to update IO stat: Prometheus response returns %s type, expected a vector", queryResult.ResultType)
+					}
 					continue
 				}
-				if queryResult.ResultType != "vector" {
-					log.Debugf("Failed to update IO stat: Prometheus response returns %s type, expected a vector", queryResult.ResultType)
-					continue
-				}
+
+				// Track which servers were updated -- any that exist in the server ad cache
+				// but that don't produce an update here will have their IOLoad set to -1
+				updated := make(map[string]struct{})
 				for _, result := range queryResult.Result {
 					serverUrlRaw, ok := result.Metric["server_url"]
 					if !ok {
@@ -287,22 +393,37 @@ func LaunchServerIOQuery(ctx context.Context, egrp *errgroup.Group) {
 						log.Debugf("Failed to update IO stat: Prometheus query response contains invalid server_url: %#v", result)
 						continue
 					}
+
+					// NOTE: We may reach this spot if the server previously succeeded in advertising, but starts to fail
+					// while still remaining resoponsive to the Prometheus queries fired by this routine. Because of this,
+					// we MUST disable the touch on hit behavior of the cache or the ads may never expire while the server
+					// is still running.
+					serverAd := serverAds.Get(serverUrl, ttlcache.WithDisableTouchOnHit[string, *server_structs.Advertisement]())
+					if serverAd == nil {
+						log.Debugf("Failed to update IO stat for server %s: server does not exist in the director", serverUrl)
+						continue
+					}
+
 					ioDerivStr := result.Values[0].Value
 					if ioDerivStr == "" {
-						log.Debugf("Skipped updating IO stat for server %s: Prometheus query responded with empty I/O value: %#v", serverUrl, result)
+						log.Debugf("Cannot set IO stat for server %s: Prometheus query responded with empty I/O value: %#v", serverUrl, result)
 						continue
-					} else {
-						ioDeriv, err := strconv.ParseFloat(ioDerivStr, 64)
-						if err != nil {
-							log.Debugf("Failed to update IO stat for server %s: failed to convert Prometheus response to a float number: %s", serverUrl, ioDerivStr)
-							continue
-						}
-						serverAd := serverAds.Get(serverUrl)
-						if serverAd == nil {
-							log.Debugf("Failed to update IO stat for server %s: server does not exist in the director", serverUrl)
-							continue
-						}
-						serverAd.Value().SetIOLoad(ioDeriv)
+					}
+
+					ioDeriv, err := strconv.ParseFloat(ioDerivStr, 64)
+					if err != nil {
+						log.Debugf("Failed to update IO stat for server %s: failed to convert Prometheus response to a float number: %s", serverUrl, ioDerivStr)
+						continue
+					}
+
+					serverAd.Value().SetIOLoad(ioDeriv)
+					updated[serverAd.Key()] = struct{}{}
+				}
+
+				// Set IOLoad=-1 for any server not updated in this round
+				for _, item := range serverAds.Items() {
+					if _, ok := updated[item.Key()]; !ok {
+						item.Value().SetIOLoad(-1)
 					}
 				}
 				log.Debugf("Successfully updated server IO stat. Received %d updates.", len(queryResult.Result))

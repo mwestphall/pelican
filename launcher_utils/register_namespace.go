@@ -26,6 +26,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
@@ -38,8 +42,9 @@ import (
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/origin"
 	"github.com/pelicanplatform/pelican/param"
-	"github.com/pelicanplatform/pelican/registry"
+	"github.com/pelicanplatform/pelican/registry/registry_client"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 type (
@@ -176,7 +181,7 @@ func keyIsRegistered(privkey jwk.Key, registryUrlStr string, prefix string) (key
 		}
 	}
 
-	var ns *server_structs.Namespace
+	var ns *server_structs.Registration
 	err = json.Unmarshal(OSDFBody, &ns)
 	if err != nil {
 		log.Error(fmt.Sprintf("Failed unmarshal namespace from response: %v, body: %v, response code: %v, URL: %v", err, OSDFBody, resp.StatusCode, registryUrl))
@@ -237,26 +242,49 @@ func registerNamespacePrep(ctx context.Context, prefix string) (key jwk.Key, reg
 			return
 		}
 	}
-	keyStatus, err := keyIsRegistered(key, registrationUrl, prefix)
-	if err != nil {
-		err = errors.Wrap(err, "Failed to determine whether namespace is already registered")
+
+	// If there are multiple keys, the active key (used to sign the key-sign challenge)
+	// can differ from the one the namespace was originally registered under, but an older key
+	// still present in the issuer keyset. Check every key in the keyset: if any of them matches,
+	// the namespace is ours.
+	allKeys := config.GetIssuerPrivateKeys()
+	if len(allKeys) == 0 {
+		err = errors.New("The in-memory keyset hasn't been populated yet")
 		return
 	}
-	switch keyStatus {
-	case keyMatch:
-		isRegistered = true
-		return
-	case keyMismatch:
+
+	mismatch := false
+	for _, candidate := range allKeys {
+		// Every key in the keyset is loaded via config.LoadSinglePEM, which assigns a
+		// key ID, so candidate.KeyID() is already non-empty here.
+		var status keyStatus
+		status, err = keyIsRegistered(candidate, registrationUrl, prefix)
+		if err != nil {
+			err = errors.Wrap(err, "Failed to determine whether namespace is already registered")
+			return
+		}
+		switch status {
+		case keyMatch:
+			isRegistered = true
+			return
+		case noKeyPresent:
+			log.Infof("Namespace %v not registered; new registration will proceed\n", prefix)
+			return
+		case keyMismatch:
+			// This key doesn't match; keep trying the rest of the keyset.
+			mismatch = true
+		}
+	}
+
+	if mismatch {
 		err = errors.Errorf("Namespace %v already registered under a different key", prefix)
 		return
-	case noKeyPresent:
-		log.Infof("Namespace %v not registered; new registration will proceed\n", prefix)
 	}
 	return
 }
 
 func registerNamespaceImpl(key jwk.Key, prefix string, siteName string, registrationEndpointURL string) error {
-	if err := registry.NamespaceRegister(key, registrationEndpointURL, "", prefix, siteName); err != nil {
+	if err := registry_client.NamespaceRegister(key, registrationEndpointURL, "", prefix, siteName); err != nil {
 		metrics.SetComponentHealthStatus(metrics.OriginCache_Registry, metrics.StatusCritical, fmt.Sprintf("XRootD server failed to register its namespace %s at the registry: %v", prefix, err))
 		return errors.Wrapf(err, "Failed to register prefix %s", prefix)
 	}
@@ -264,14 +292,165 @@ func registerNamespaceImpl(key jwk.Key, prefix string, siteName string, registra
 	return nil
 }
 
+// The registration edit token attached to the completion link is valid for
+// origin.RegEditTokenLifetime (15 minutes); re-write the link (with a fresh
+// token) at a shorter interval so the most recent link is always usable.
+var regCompletionLinkInterval = 10 * time.Minute // var so tests can shorten the poll period
+
+// Request-link lines for this server's incomplete registrations, one per
+// prefix, mirrored into Server.RegistrationCompletionLinkFile.
+var (
+	regCompletionLinksMutex sync.Mutex
+	regCompletionLinks      = make(map[string]string)
+)
+
+// updateRegCompletionLinkFile records (line != "") or clears (line == "") the
+// request-link line for the given prefix, then re-writes the registration
+// completion link file so it always holds the current set of links. The file
+// is removed once no incomplete registration remains. It returns the file's
+// new contents along with its path. An empty Server.RegistrationCompletionLinkFile
+// disables the reminder, so watchRegistrationCompletion never starts and this
+// is not reached from a running server; the guard below only keeps a direct
+// caller from touching the disk in that case.
+func updateRegCompletionLinkFile(prefix string, line string) (contents string, path string, err error) {
+	regCompletionLinksMutex.Lock()
+	defer regCompletionLinksMutex.Unlock()
+	if line == "" {
+		delete(regCompletionLinks, prefix)
+	} else {
+		regCompletionLinks[prefix] = line
+	}
+	prefixes := make([]string, 0, len(regCompletionLinks))
+	for p := range regCompletionLinks {
+		prefixes = append(prefixes, p)
+	}
+	sort.Strings(prefixes)
+	builder := strings.Builder{}
+	for _, p := range prefixes {
+		builder.WriteString(regCompletionLinks[p])
+		builder.WriteString("\n")
+	}
+	contents = builder.String()
+	path = param.Server_RegistrationCompletionLinkFile.GetString()
+	if path == "" {
+		return
+	}
+	if contents == "" {
+		if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+			err = rmErr
+		}
+		return
+	}
+	// Written atomically: the file is re-written on every poll cycle while
+	// users (and tests) may be reading it, and must never appear empty.
+	err = utils.WriteFileAtomic(path, []byte(contents), 0600)
+	return
+}
+
+// watchRegistrationCompletion polls the registry for the registration
+// completeness of the given prefix. While the registration is incomplete, it
+// funnels the "request link" — the registry edit URL plus a fresh short-lived
+// access token minted with this server's issuer key — into the registration
+// completion link file and re-writes the file on each poll cycle, then prints
+// the file to the server's log (and hence stdout) right away, so the link is
+// always fresh. The loop ends once the registration is complete, the registry
+// doesn't support completeness checks, or the context is done; whichever way
+// it ends, the prefix's link is retired from the file on the way out.
+//
+// An empty Server.RegistrationCompletionLinkFile disables the reminder
+// altogether: no watcher is started, so the registry is not polled for
+// completeness and nothing is logged or written. The registration status the
+// origin web UI shows is fetched separately and is not affected.
+func watchRegistrationCompletion(ctx context.Context, egrp *errgroup.Group, prefix string) {
+	if param.Server_RegistrationCompletionLinkFile.GetString() == "" {
+		log.Debugf("%s is empty; the registration completion reminder is disabled, so no completion link will be logged or written for %s",
+			param.Server_RegistrationCompletionLinkFile.GetName(), prefix)
+		return
+	}
+	egrp.Go(func() error {
+		// Retire this prefix's link whenever the watcher stops (context cancellation or group exit)
+		defer func() {
+			if _, path, err := updateRegCompletionLinkFile(prefix, ""); err != nil {
+				log.Warningf("Failed to retire the registration completion link for %s from %s: %v", prefix, path, err)
+			}
+		}()
+		ticker := time.NewTicker(regCompletionLinkInterval)
+		defer ticker.Stop()
+		for {
+			res, err := origin.FetchRegStatus([]string{prefix})
+			if errors.Is(err, origin.RegistryNotImplErr) {
+				log.Debugf("The registry doesn't support registration completeness checks; no completion link will be logged for %s", prefix)
+				return nil
+			} else if err != nil {
+				log.Warningf("Failed to check registration completeness for %s: %v", prefix, err)
+			} else if result, ok := res.Results[prefix]; !ok {
+				log.Warningf("Registry response does not contain the registration status for %s", prefix)
+			} else if result.Completed {
+				log.Infof("Registration for %s is complete", prefix)
+				return nil // the deferred retire removes the link
+			} else if result.EditUrl != "" {
+				link := result.EditUrl
+				line := ""
+				if accessToken, tErr := origin.MintRegistrationEditToken(ctx); tErr != nil {
+					log.Warningf("Failed to mint an access token for the registration completion link for %s: %v", prefix, tErr)
+					line = fmt.Sprintf("Complete server registration at %s", link)
+				} else {
+					expiry := time.Now().Add(origin.RegEditTokenLifetime)
+					if parsed, pErr := url.Parse(link); pErr == nil {
+						q := parsed.Query()
+						q.Set("access_token", accessToken)
+						parsed.RawQuery = q.Encode()
+						link = parsed.String()
+					}
+					line = fmt.Sprintf("Complete server registration at %s (expire at %s)", link, expiry.Format(time.RFC1123))
+				}
+				contents, path, wErr := updateRegCompletionLinkFile(prefix, line)
+				if wErr != nil {
+					log.Warningf("Failed to write the registration completion link file %s: %v", path, wErr)
+				}
+				if msg := strings.TrimSpace(result.Msg); msg != "" {
+					log.Warningf("Registration for %s is incomplete: %s", prefix, msg)
+				}
+				log.Errorf("Server registration is incomplete; open the link below in a browser and log in to the registry to complete it (a fresh link is written to %s every %s):\n%s",
+					path, regCompletionLinkInterval, strings.TrimRight(contents, "\n"))
+			} else {
+				// Incomplete with no link to offer: the registry could not
+				// resolve the registration (e.g. the prefix is no longer
+				// registered, or a lookup failed on its side). Surface the
+				// registry's explanation instead of silently retrying, and
+				// remove any link written on an earlier poll to avoid the file
+				// from keeping a link the registry no longer stands behind.
+				// Limitation: A transient failure clears the link briefly;
+				// the next successful poll writes a fresh one.
+				msg := strings.TrimSpace(result.Msg)
+				if msg == "" {
+					msg = "the registry returned no explanation"
+				}
+				log.Warningf("Registration for %s is incomplete and no completion link is available: %s", prefix, msg)
+				if _, path, wErr := updateRegCompletionLinkFile(prefix, ""); wErr != nil {
+					log.Warningf("Failed to update the registration completion link file %s: %v", path, wErr)
+				}
+			}
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				return nil
+			}
+		}
+	})
+}
+
 // Register the namespace. If failed, retry every 10s (default)
 func RegisterNamespaceWithRetry(ctx context.Context, egrp *errgroup.Group, prefix string) error {
 	retryInterval := param.Server_RegistrationRetryInterval.GetDuration()
 	if retryInterval == 0 {
-		log.Warning("Server.RegistrationRetryInterval is 0. Fall back to 10s")
+		log.Warningf("%s is 0. Fall back to 10s", param.Server_RegistrationRetryInterval.GetName())
 		retryInterval = 10 * time.Second
 	}
 	siteName := param.Xrootd_Sitename.GetString()
+	if siteName == "" {
+		return errors.Errorf("Server name isn't set. Please set the name via %s", param.Xrootd_Sitename.GetName())
+	}
 
 	key, url, isRegistered, err := registerNamespacePrep(ctx, prefix)
 	if err != nil {
@@ -280,13 +459,24 @@ func RegisterNamespaceWithRetry(ctx context.Context, egrp *errgroup.Group, prefi
 	if isRegistered {
 		metrics.SetComponentHealthStatus(metrics.OriginCache_Registry, metrics.StatusOK, "")
 		log.Debugf("Origin already has prefix %v registered\n", prefix)
+		// Because the namespace is already registered, the all-keys initial registration
+		// below is skipped. If the issuer keyset gained keys while the server was down
+		// (e.g. a new .pem was added to the issuer-keys directory before this restart), the
+		// registry would still hold a stale subset of our keys. Reconcile by pushing the full
+		// public keyset; the registry no-ops when nothing changed. Best-effort: a failure here
+		// must not block startup, and the runtime key-refresh watcher will retry on changes.
+		if err := updateNamespacesPubKey(ctx, []string{prefix}); err != nil {
+			log.Warnf("Failed to reconcile registered issuer public keys for prefix %s: %v", prefix, err)
+		}
 		if err := origin.FetchAndSetRegStatus(prefix); err != nil {
 			return errors.Wrapf(err, "failed to fetch registration status for the prefix %s", prefix)
 		}
+		watchRegistrationCompletion(ctx, egrp, prefix)
 		return nil
 	}
 
 	if err = registerNamespaceImpl(key, prefix, siteName, url); err == nil {
+		watchRegistrationCompletion(ctx, egrp, prefix)
 		return nil
 	}
 	log.Errorf("Failed to register with namespace service: %v; will automatically retry in 10 seconds\n", err)
@@ -303,6 +493,7 @@ func RegisterNamespaceWithRetry(ctx context.Context, egrp *errgroup.Group, prefi
 					if err := origin.FetchAndSetRegStatus(prefix); err != nil {
 						log.Errorf("failed to fetch registration status for the prefix %s: %v", prefix, err)
 					}
+					watchRegistrationCompletion(ctx, egrp, prefix)
 					return nil
 				}
 				log.Errorf("Failed to register with namespace service: %v; will automatically retry in 10 seconds\n", err)

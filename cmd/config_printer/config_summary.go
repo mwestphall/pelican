@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -21,7 +21,6 @@ package config_printer
 import (
 	"reflect"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
@@ -32,12 +31,18 @@ func configSummary(cmd *cobra.Command, args []string) {
 	defaultConfig := viper.New()
 	config.SetBaseDefaultsInConfig(defaultConfig)
 
-	if err := config.InitConfigDir(defaultConfig); err != nil {
-		log.Errorf("Error initializing config directory: %v", err)
-	}
+	config.InitConfigDir(defaultConfig)
 
-	defaultConfigMap := initClientAndServerConfig(defaultConfig)
-	currentConfigMap := initClientAndServerConfig(viper.GetViper())
+	defaultConfigMap := initClientAndServerConfig(defaultConfig, ConfigLoadOptions{})
+	currentConfigMap := initClientAndServerConfig(viper.GetViper(), ConfigLoadOptions{
+		Service:       service,
+		WithDiscovery: withDiscovery,
+	})
+
+	// Use JSON format if either global --json flag is set or subcommand flag --format=json is specified
+	if jsonFlag, _ := cmd.Root().PersistentFlags().GetBool("json"); jsonFlag {
+		format = "json"
+	}
 
 	if diff := compareStructsAsym(currentConfigMap, defaultConfigMap); diff != nil {
 		printConfig(diff, format)
@@ -53,14 +58,14 @@ func compareStructsAsym(v1, v2 interface{}) interface{} {
 	val1 := reflect.ValueOf(v1)
 	val2 := reflect.ValueOf(v2)
 
-	if val1.Kind() == reflect.Ptr {
+	if val1.Kind() == reflect.Pointer {
 		if val1.IsNil() {
 			val1 = reflect.Value{}
 		} else {
 			val1 = val1.Elem()
 		}
 	}
-	if val2.Kind() == reflect.Ptr {
+	if val2.Kind() == reflect.Pointer {
 		if val2.IsNil() {
 			val2 = reflect.Value{}
 		} else {

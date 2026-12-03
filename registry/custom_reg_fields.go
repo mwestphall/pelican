@@ -163,7 +163,7 @@ func convertCustomRegFields(configFields []customRegFieldsConfig) []registration
 }
 
 // Helper function to exclude pubkey field from marshaling into json
-func excludePubKey(nss []server_structs.Namespace) (nssNew []NamespaceWOPubkey) {
+func excludePubKey(nss []server_structs.Registration) (nssNew []NamespaceWOPubkey) {
 	nssNew = make([]NamespaceWOPubkey, 0)
 	for _, ns := range nss {
 		nsNew := NamespaceWOPubkey{
@@ -234,7 +234,7 @@ func InitInstConfig(ctx context.Context, egrp *errgroup.Group) error {
 		// Read from Registry.Institutions if Registry.InstitutionsUrl is empty
 		// or Registry.Institutions and Registry.InstitutionsUrl are both set
 		if len(institutions) > 0 {
-			log.Warning("Registry.Institutions and Registry.InstitutionsUrl are both set. Registry.InstitutionsUrl is ignored")
+			log.Warningf("%s and %s are both set. %s is ignored", param.Registry_Institutions.GetName(), param.Registry_InstitutionsUrl.GetName(), param.Registry_InstitutionsUrl.GetName())
 			if isUnique, err := checkUniqueOptions(institutions); !isUnique {
 				return errors.Wrap(err, "Institution options from the config are not unique")
 			}
@@ -248,10 +248,19 @@ func InitInstConfig(ctx context.Context, egrp *errgroup.Group) error {
 		instCacheTTL := param.Registry_InstitutionsUrlReloadMinutes.GetDuration()
 		institutions, err := getCachedOptions(param.Registry_InstitutionsUrl.GetString(), instCacheTTL)
 		if err != nil {
-			return err
+			// Don't block startup on an unavailable institution API.
+			// OptionsUrl is still set above, so once that API recovers, subsequent
+			// requests (getNamespaceRegFields, validateInstitution, listInstitutions)
+			// will fetch and cache the list normally. Until then, those endpoints
+			// should return errors for institution-dependent operations.
+			log.Warningf(
+				"Failed to fetch institutions from %s during startup: %v. "+
+					"Registry will start without a pre-populated institutions list.",
+				param.Registry_InstitutionsUrl.GetString(), err,
+			)
+		} else {
+			registrationFields[instRegIdx].Options = institutions
 		}
-
-		registrationFields[instRegIdx].Options = institutions
 	}
 
 	if isUnique, err := checkUniqueOptions(institutions); !isUnique {

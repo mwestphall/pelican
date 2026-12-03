@@ -34,18 +34,23 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/metrics"
+	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_structs"
 )
 
 type (
 	launchInfo struct {
-		ctx    context.Context
-		expiry time.Time
-		pid    int
-		name   string
+		ctx      context.Context
+		expiry   time.Time
+		pid      int
+		name     string
+		killFunc func(pid int, sig int) error
 	}
 )
 
@@ -117,6 +122,7 @@ func (launcher DaemonLauncher) Launch(ctx context.Context) (context.Context, int
 	if err != nil {
 		return ctx, -1, err
 	}
+	cmd.Dir = launcher.RunDir
 
 	if launcher.Uid != -1 && launcher.Gid != -1 {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -150,6 +156,13 @@ func (launcher DaemonLauncher) Launch(ctx context.Context) (context.Context, int
 		cmd.Env = append(newEnv, launcher.ExtraEnv...)
 	}
 
+	if len(launcher.InheritFds) > 0 {
+		cmd.ExtraFiles = make([]*os.File, len(launcher.InheritFds))
+		for idx, fd := range launcher.InheritFds {
+			cmd.ExtraFiles[idx] = os.NewFile(uintptr(fd), "")
+		}
+	}
+
 	if err := cmd.Start(); err != nil {
 		return ctx, -1, err
 	}
@@ -160,6 +173,19 @@ func (launcher DaemonLauncher) Launch(ctx context.Context) (context.Context, int
 		cancel(cmd.Wait())
 	}()
 	return ctx_result, cmd.Process.Pid, nil
+}
+
+func (launcher DaemonLauncher) KillFunc() func(pid int, sig int) error {
+	return func(pid int, sig int) error {
+		process, err := os.FindProcess(pid)
+		if err != nil {
+			return errors.Wrapf(err, "unable to find PID %d", pid)
+		}
+		if err = process.Signal(syscall.Signal(sig)); err != nil {
+			return errors.Wrapf(err, "failed to send signal %d to process with pid %d", sig, pid)
+		}
+		return nil
+	}
 }
 
 func LaunchDaemons(ctx context.Context, launchers []Launcher, egrp *errgroup.Group) (pids []int, err error) {
@@ -180,13 +206,14 @@ func LaunchDaemons(ctx context.Context, launchers []Launcher, egrp *errgroup.Gro
 		daemons[idx].ctx = newCtx
 		daemons[idx].pid = pid
 		daemons[idx].name = daemon.Name()
+		daemons[idx].killFunc = daemon.KillFunc()
 		pids[idx] = pid
 		log.Infoln("Successfully launched", daemon.Name())
 		metrics.SetComponentHealthStatus(metrics.HealthStatusComponent(metricName), metrics.StatusOK, "")
 	}
 
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGHUP)
 	cases := make([]reflect.SelectCase, len(daemons)+2)
 	for idx, daemon := range daemons {
 		cases[idx].Dir = reflect.SelectRecv
@@ -208,10 +235,19 @@ func LaunchDaemons(ctx context.Context, launchers []Launcher, egrp *errgroup.Gro
 				if !ok {
 					panic(errors.New("Unable to convert signal to syscall.Signal"))
 				}
+				if sys_sig == syscall.SIGTERM {
+					log.Warnf("Received SIGTERM, pausing the signal forwarding to daemons for %s", param.Xrootd_ShutdownTimeout.GetDuration().String())
+					time.Sleep(param.Xrootd_ShutdownTimeout.GetDuration())
+				}
+				if sys_sig == syscall.SIGHUP {
+					log.Warnf("Received SIGHUP, reloading the daemons for %s", param.Xrootd_ShutdownTimeout.GetDuration().String())
+					time.Sleep(param.Xrootd_ShutdownTimeout.GetDuration())
+				}
 				log.Warnf("Forwarding signal %v to daemons\n", sys_sig)
 				var lastErr error
-				for idx, daemon := range daemons {
-					if err = syscall.Kill(daemon.pid, sys_sig); err != nil {
+				for idx := range daemons {
+					daemon := &daemons[idx]
+					if err = daemon.killFunc(daemon.pid, int(sys_sig)); err != nil {
 						lastErr = errors.Wrapf(err, "Failed to forward signal to %s process", launchers[idx].Name())
 					}
 					daemon.expiry = time.Now().Add(10 * time.Second)
@@ -226,7 +262,7 @@ func LaunchDaemons(ctx context.Context, launchers []Launcher, egrp *errgroup.Gro
 				// Kill the daemon if it's still alive
 				exists := checkPIDExists(daemons[chosen].pid)
 				if exists {
-					if err = syscall.Kill(daemons[chosen].pid, syscall.SIGTERM); err != nil {
+					if err = daemons[chosen].killFunc(daemons[chosen].pid, int(syscall.SIGTERM)); err != nil {
 						err = errors.Wrapf(err, "Failed to kill %s with pid %d", daemons[chosen].name, daemons[chosen].pid)
 						log.Errorln(err)
 						return err
@@ -235,15 +271,56 @@ func LaunchDaemons(ctx context.Context, launchers []Launcher, egrp *errgroup.Gro
 					log.Infof("Daemon %q with pid %d was killed", daemons[chosen].name, daemons[chosen].pid)
 				}
 				if waitResult := context.Cause(daemons[chosen].ctx); waitResult != nil {
+					metricName := strings.SplitN(launchers[chosen].Name(), ".", 2)[0]
+					if IsExpectedRestart() {
+						metrics.SetComponentHealthStatus(metrics.HealthStatusComponent(metricName), metrics.StatusShuttingDown, "XRootD restart in progress")
+						log.Infof("Daemon %q exited during expected restart: %v", daemons[chosen].name, waitResult)
+						return nil
+					}
 					if !daemons[chosen].expiry.IsZero() {
 						return nil
 					} else if errors.Is(waitResult, context.Canceled) {
 						return nil
 					}
-					metricName := strings.SplitN(launchers[chosen].Name(), ".", 2)[0]
 					metrics.SetComponentHealthStatus(metrics.HealthStatusComponent(metricName), metrics.StatusCritical,
 						launchers[chosen].Name()+" process failed unexpectedly")
 					err = errors.Wrapf(waitResult, "%s process failed unexpectedly", launchers[chosen].Name())
+
+					// determine service key
+					failedDaemon := launchers[chosen].Name()
+					serviceKey := "unknown"
+					for _, launcher := range launchers {
+						if launcher.Name() == failedDaemon {
+							if strings.Contains(failedDaemon, "origin") {
+								serviceKey = server_structs.OriginType.String()
+							} else if strings.Contains(failedDaemon, "cache") {
+								serviceKey = server_structs.CacheType.String()
+							}
+							break
+						}
+					}
+
+					if serviceKey == "unknown" {
+						log.Error("Unable to determine service key for failed daemon: ", failedDaemon)
+					}
+
+					crashTimestamp := time.Now()
+					crashTimestampUnix := crashTimestamp.Unix()
+					log.Debug("Recording xrootd crash at time: ", crashTimestamp.Format(time.RFC3339))
+
+					// In some unit-test contexts, the server DB is not initialized; don't crash the
+					// whole process while attempting to record crash telemetry.
+					if database.ServerDatabase == nil {
+						log.Debug("Skipping xrootd crash recording: ServerDatabase is nil")
+					} else {
+						dbErr := database.CreateOrUpdateCounter(serviceKey, int(crashTimestampUnix))
+						if dbErr != nil {
+							// Best-effort only: do not mask the real daemon failure due to an
+							// auxiliary telemetry write failure.
+							log.Debug("Error recording xrootd crash: ", dbErr)
+						}
+					}
+					metrics.PelicanServerXRootDLastCrash.With(prometheus.Labels{"server_type": serviceKey}).Set(float64(crashTimestampUnix))
 					log.Errorln(err)
 					return err
 				}
@@ -253,7 +330,7 @@ func LaunchDaemons(ctx context.Context, launchers []Launcher, egrp *errgroup.Gro
 				for idx, daemon := range daemons {
 					// Daemon is expired, clean up
 					if !daemon.expiry.IsZero() && time.Now().After(daemon.expiry) {
-						if err = syscall.Kill(daemon.pid, syscall.SIGKILL); err != nil {
+						if err = daemon.killFunc(daemon.pid, int(syscall.SIGKILL)); err != nil {
 							err = errors.Wrapf(err, "Failed to SIGKILL the %s process", launchers[idx].Name())
 							log.Errorln(err)
 							return err

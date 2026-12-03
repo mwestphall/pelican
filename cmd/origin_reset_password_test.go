@@ -1,8 +1,8 @@
-//go:build !windows
+//go:build server && !windows
 
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -25,7 +25,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tg123/go-htpasswd"
@@ -38,16 +37,17 @@ import (
 )
 
 func TestResetPassword(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
 
 	dirName := t.TempDir()
 	server_utils.ResetTestState()
-	viper.Set("ConfigDir", dirName)
-	config.InitConfig()
-	viper.Set("Server.WebPort", 8444)
-	viper.Set("Origin.Port", 8443)
+	test_utils.MockFederationRoot(t, nil, nil)
+	require.NoError(t, param.ConfigBase.Set(dirName))
+	require.NoError(t, param.Server_WebPort.Set(8444))
+	require.NoError(t, param.Origin_Port.Set(8443))
 	err := config.InitServer(ctx, server_structs.OriginType)
 	require.NoError(t, err)
 

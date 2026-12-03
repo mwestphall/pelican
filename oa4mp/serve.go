@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -26,24 +26,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"text/template"
 
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/mitchellh/mapstructure"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/daemon"
-	"github.com/pelicanplatform/pelican/oauth2"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/param"
 )
 
 type (
 	oa4mpConfig struct {
-		ClientID                string
-		ClientSecret            string
 		IssuerURL               string
 		JwksLocation            string
 		ScitokensServerLocation string
@@ -68,24 +68,117 @@ type (
 	}
 
 	authzTemplate struct {
-		Actions []string `mapstructure:"actions"`
-		Prefix  string   `mapstructure:"prefix"`
+		Actions      []string `mapstructure:"actions"`
+		Prefix       string   `mapstructure:"prefix"`
+		Users        []string `mapstructure:"users"`
+		Groups       []string `mapstructure:"groups"`
+		GroupRegexes []string `mapstructure:"group_regexes"`
 	}
 )
 
 var (
-	//go:embed resources/server-config.xml
+	//go:embed resources/tomcat-config/server.xml
+	tomcatConfigTmpl string
+
+	//go:embed resources/oa4mp-config/cfg.xml
 	serverConfigTmpl string
 
-	//go:embed resources/proxy-config.xml
-	proxyConfigTmpl string
+	//go:embed resources/oa4mp-config/web.xml
+	webappConfigTmpl string
 
-	//go:embed resources/policies.qdl
+	//go:embed resources/qdl-scripts/policies.qdl
 	policiesQdlTmpl string
 
-	//go:embed resources/id_token_policies.qdl
+	//go:embed resources/qdl-scripts/id_token_policies.qdl
 	idTokenPoliciesQdlTmpl string
 )
+
+// CompiledAuthz is a pre-compiled authorization template rule.
+// Exported so that per-namespace issuers can hold their own rule sets.
+type CompiledAuthz struct {
+	Actions       []string
+	Prefix        string
+	UserSet       map[string]struct{}
+	GroupLiterals map[string]struct{}
+	GroupRegexes  []*regexp.Regexp
+}
+
+var compiledAuthzRules []*CompiledAuthz
+
+func compileAuthzRules(raw authzTemplate) (*CompiledAuthz, error) {
+	compiled := &CompiledAuthz{
+		Actions:       raw.Actions,
+		Prefix:        raw.Prefix,
+		UserSet:       make(map[string]struct{}),
+		GroupLiterals: make(map[string]struct{}),
+		GroupRegexes:  make([]*regexp.Regexp, 0, len(raw.GroupRegexes)),
+	}
+
+	for _, user := range raw.Users {
+		compiled.UserSet[user] = struct{}{}
+	}
+
+	for _, group := range raw.Groups {
+		compiled.GroupLiterals[group] = struct{}{}
+	}
+
+	for _, rgx := range raw.GroupRegexes {
+		rx, err := regexp.Compile(rgx)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to compile group regex: %s", rgx)
+		}
+		compiled.GroupRegexes = append(compiled.GroupRegexes, rx)
+	}
+
+	return compiled, nil
+}
+
+// InitAuthzRules compiles the Issuer.AuthorizationTemplates into the
+// compiledAuthzRules slice.  This can be called independently of
+// ConfigureOA4MP for the embedded OIDC issuer to use.
+func InitAuthzRules() error {
+	authzTemplates := []authzTemplate{}
+	if err := param.Issuer_AuthorizationTemplates.Unmarshal(&authzTemplates); err != nil {
+		return errors.Wrap(err, "Failed to parse the Issuer.AuthorizationTemplates config")
+	}
+
+	compiled, err := CompileAuthzTemplates(authzTemplates)
+	if err != nil {
+		return err
+	}
+	compiledAuthzRules = compiled
+	return nil
+}
+
+// CompileAuthzTemplates compiles a list of raw authorization template maps
+// into CompiledAuthz rules.  Each map should have the same keys as the
+// Issuer.AuthorizationTemplates config entries (actions, prefix, groups, etc.).
+func CompileAuthzTemplates(raw interface{}) ([]*CompiledAuthz, error) {
+	// Decode via mapstructure to support both []authzTemplate and
+	// []map[string]interface{} (the form viper/param returns).
+	var templates []authzTemplate
+	cfg := &mapstructure.DecoderConfig{
+		Result:  &templates,
+		TagName: "mapstructure",
+	}
+	decoder, err := mapstructure.NewDecoder(cfg)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to create decoder for authorization templates")
+	}
+	if err := decoder.Decode(raw); err != nil {
+		return nil, errors.Wrap(err, "failed to decode authorization templates")
+	}
+
+	var rules []*CompiledAuthz
+	for _, tmpl := range templates {
+		compiled, err := compileAuthzRules(tmpl)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to compile authorization template: %v", tmpl)
+		}
+		rules = append(rules, compiled)
+	}
+	return rules, nil
+}
 
 func writeOA4MPFile(fname string, data []byte, perm os.FileMode) error {
 	user, err := config.GetOA4MPUser()
@@ -133,13 +226,6 @@ func writeOA4MPConfig(oconf oa4mpConfig, fname, templateInput string) error {
 }
 
 func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
-	var oauth2Client oauth2.Config
-	oauth2Client, _, err = oauth2.ServerOIDCClient()
-	if err != nil {
-		err = errors.Wrap(err, "Unable to launch token issuer component because OIDC is not configured")
-		return
-	}
-
 	// For now, we only request the openid scope -- but OA4MP requires us to list all the ones we
 	// don't want as well.
 	scopesSupported, err := config.GetOIDCSupportedScopes()
@@ -190,8 +276,16 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 
 	oidcAuthnUserClaim := param.Issuer_OIDCAuthenticationUserClaim.GetString()
 	groupSource := param.Issuer_GroupSource.GetString()
+	if groupSource != "" && groupSource != "none" &&
+		groupSource != database.GroupSourceTypeOIDC &&
+		groupSource != database.GroupSourceTypeGitHub &&
+		groupSource != database.GroupSourceTypeFile &&
+		groupSource != database.GroupSourceTypeInternal {
+		err = errors.New("invalid group source: " + groupSource)
+		return
+	}
 	groupFile := param.Issuer_GroupFile.GetString()
-	if groupFile == "" && groupSource == "file" {
+	if groupFile == "" && groupSource == database.GroupSourceTypeFile {
 		err = errors.New("Issuer.GroupFile must be set to use the 'file' group source")
 		return
 	}
@@ -202,6 +296,17 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 		err = errors.Wrap(err, "Failed to parse the Issuer.AuthorizationTemplates config")
 		return
 	}
+
+	compiledAuthzRules = nil
+	for _, authz := range authzTemplates {
+		compiled, cErr := compileAuthzRules(authz)
+		if cErr != nil {
+			err = errors.Wrapf(cErr, "failed to compile authorization template: %v", authz)
+			return
+		}
+		compiledAuthzRules = append(compiledAuthzRules, compiled)
+	}
+
 	groupAuthzTemplates := []authzTemplate{}
 	userAuthzTemplates := []authzTemplate{}
 	for _, authz := range authzTemplates {
@@ -216,6 +321,16 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 				scope_actions = append(scope_actions, "storage.create")
 			case "modify":
 				scope_actions = append(scope_actions, "storage.modify")
+			case "collection_read":
+				scope_actions = append(scope_actions, "collection.read")
+			case "collection_write":
+				scope_actions = append(scope_actions, "collection.modify")
+			case "collection_create":
+				scope_actions = append(scope_actions, "collection.create")
+			case "collection_modify":
+				scope_actions = append(scope_actions, "collection.modify")
+			case "collection_delete":
+				scope_actions = append(scope_actions, "collection.delete")
 			default:
 				scope_actions = append(scope_actions, scope)
 			}
@@ -256,8 +371,6 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 	}
 
 	oconf := oa4mpConfig{
-		ClientID:                oauth2Client.ClientID,
-		ClientSecret:            oauth2Client.ClientSecret,
 		IssuerURL:               param.Server_ExternalWebUrl.GetString() + "/api/v1.0/issuer",
 		JwksLocation:            keyPath,
 		ScitokensServerLocation: param.Issuer_ScitokensServerLocation.GetString(),
@@ -279,11 +392,7 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 	varQdlScitokensPath := filepath.Join(param.Issuer_ScitokensServerLocation.GetString(), "var",
 		"qdl", "scitokens")
 
-	err = writeOA4MPConfig(oconf, filepath.Join(etcPath, "server-config.xml"), serverConfigTmpl)
-	if err != nil {
-		return
-	}
-	err = writeOA4MPConfig(oconf, filepath.Join(etcPath, "proxy-config.xml"), proxyConfigTmpl)
+	err = writeOA4MPConfig(oconf, filepath.Join(etcPath, "cfg.xml"), serverConfigTmpl)
 	if err != nil {
 		return
 	}
@@ -294,11 +403,6 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 		return
 	}
 
-	user, err := config.GetOA4MPUser()
-	if err != nil {
-		return
-	}
-
 	// If the HTTP socket already exists then tomcat will refuse to configure.
 	socketName := filepath.Join(param.Issuer_ScitokensServerLocation.GetString(), "var", "http.sock")
 	if err = os.Remove(socketName); err != nil && !errors.Is(err, syscall.ENOENT) {
@@ -306,28 +410,49 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 		return
 	}
 
-	// Ensure the OA4MP storage directory exists and has correct permissions and ownership
-	OA4MPStoragePath := "/opt/scitokens-server/var/storage"
+	// Ensure the OA4MP storage directory exists and has the correct permissions and ownership.
+	// We cannot be certain that the current UID and GID of the OA4MP user matches any existing
+	// files because it was only in v7.24 that we finally set those IDs in stone.
+	OA4MPStoragePath := filepath.Join(param.Issuer_ScitokensServerLocation.GetString(), "var", "storage")
 
-	if err = os.Chmod(OA4MPStoragePath, 0700); err != nil {
-		if os.IsNotExist(err) {
-			log.Debugln("OA4MP storage directory does not exist. Creating", OA4MPStoragePath)
-			if err = os.MkdirAll(OA4MPStoragePath, 0755); err != nil {
-				err = errors.Wrap(err, "failed to create OA4MP storage directory")
-				return
-			}
-			if err = os.Chmod(OA4MPStoragePath, 0700); err != nil {
-				err = errors.Wrap(err, "failed to change the permissions of OA4MP storage directory after creating it")
-				return
-			}
-		} else {
-			err = errors.Wrap(err, "failed to change the permissions of OA4MP storage directory")
-			return
-		}
+	user, err := config.GetOA4MPUser()
+	if err != nil {
+		return
 	}
 
-	if err = os.Chown(OA4MPStoragePath, user.Uid, user.Gid); err != nil {
-		err = errors.Wrap(err, "failed to change the ownership of OA4MP storage directory")
+	// Create the directory if it doesn't exist
+	if err = os.MkdirAll(OA4MPStoragePath, 0700); err != nil {
+		err = errors.Wrap(err, "failed to create OA4MP's storage directory")
+		return
+	}
+
+	// Walk the entire directory tree to set ownership and permissions
+	err = filepath.WalkDir(OA4MPStoragePath, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		// Set ownership to OA4MP user
+		if chownErr := os.Chown(path, user.Uid, user.Gid); chownErr != nil {
+			return errors.Wrapf(chownErr, "failed to change ownership of '%s'", path)
+		}
+
+		// Set permissions: u=rwX,go= (0700 for directories, 0600 for files)
+		var perm os.FileMode
+		if d.IsDir() {
+			perm = 0700 // rwx------ for directories
+		} else {
+			perm = 0600 // rw------- for files
+		}
+
+		if chmodErr := os.Chmod(path, perm); chmodErr != nil {
+			return errors.Wrapf(chmodErr, "failed to change permissions of '%s'", path)
+		}
+
+		return nil
+	})
+	if err != nil {
+		err = errors.Wrap(err, "failed to set ownership and permissions for OA4MP's storage directory tree")
 		return
 	}
 
@@ -355,6 +480,18 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 		//err = nil
 	}
 	log.Debugln("Output from issuer environment bootstrap script:", string(stdoutErr))
+
+	tomcatConfigPath := filepath.Join(param.Issuer_TomcatLocation.GetString(), "conf", "server.xml")
+	err = writeOA4MPConfig(oconf, tomcatConfigPath, tomcatConfigTmpl)
+	if err != nil {
+		return
+	}
+
+	webappConfigPath := filepath.Join(param.Issuer_TomcatLocation.GetString(), "webapps", "scitokens-server", "WEB-INF", "web.xml")
+	err = writeOA4MPConfig(oconf, webappConfigPath, webappConfigTmpl)
+	if err != nil {
+		return
+	}
 
 	tomcatPath := filepath.Join(param.Issuer_TomcatLocation.GetString(), "bin", "catalina.sh")
 	launcher = daemon.DaemonLauncher{

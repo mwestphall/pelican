@@ -45,6 +45,13 @@ description: >-
   If the client failed to start, or was started with invalid parameters, or otherwise believes what it
   was asked to do is impossible or the request itself is malformed.
 retryable: false
+---
+type: Parameter.FileNotFound
+code: 1011
+clientExitCode: 4
+description: >-
+  If the client was started with a file that does not exist.
+retryable: false
 
 ############################
 #    Resolution Errors     #
@@ -56,6 +63,25 @@ clientExitCode: 5
 description: >-
   Indicates that the client failed to even attempt to contact the server.
 retryable: false
+---
+type: Resolution.Timeout
+code: 2001
+clientExitCode: 5
+description: >-
+  The client timed out while querying for federation metadata during discovery.
+  This could be a DNS timeout, a dial timeout, or a header timeout. This is
+  often a transient network error that can be resolved by retrying.
+retryable: true
+---
+type: Resolution.ConnectionFailure
+code: 2002
+clientExitCode: 5
+description: >-
+  The client failed to connect while querying for federation metadata during discovery.
+  This could be a network unreachable error, no route to host, proxy connection refused,
+  or DNS connection refused. This is often a transient network error that can be resolved
+  by retrying.
+retryable: true
 
 ############################
 #      Contact Errors      #
@@ -95,6 +121,21 @@ clientExitCode: 6
 description: >-
   The client attempted to contact the registry (usually through the director) but failed to do so.
 retryable: false
+---
+type: Contact.ConnectionReset
+code: 3005
+clientExitCode: 6
+description: >-
+  The client attempted to contact a server but the connection was reset by the remote peer.
+  This is often a transient network error that can be resolved by retrying.
+retryable: true
+---
+type: Contact.ConnectionSetup
+code: 3006
+clientExitCode: 6
+description: >-
+  The client attempted to establish a connection to the server but failed before the request could be completed.
+retryable: true
 
 ############################
 #   Authorization Errors   #
@@ -106,6 +147,15 @@ clientExitCode: 7
 description: >-
   The client contacted the server but failed to authenticate, or failed to authorize, or if
   the server replied with an authorization error when the file was requested or sent.
+retryable: false
+---
+type: Authorization.TokenNotFound
+code: 4010
+clientExitCode: 7
+description: >-
+  The client requires a credential or token for the transfer but none was
+  discovered or could be generated. The user may need to provide credentials
+  or configure token acquisition.
 retryable: false
 
 ############################
@@ -125,7 +175,7 @@ code: 5011
 clientExitCode: 8
 description: >-
   If the client successfully contacted the server but the desired file does not exist for download.
-  The user might have enterred the wrong URL or the file might not yet be at the specified origin.
+  The user might have entered the wrong URL or the file might not yet be at the specified origin.
 retryable: false
 ---
 type: Specification.FileNotCreated
@@ -133,6 +183,14 @@ code: 5002
 clientExitCode: 8
 description: >-
   If the client successfully contacted the server but the desired file for upload could not be created.
+retryable: false
+---
+type: Specification.FileAlreadyExists
+code: 5012
+clientExitCode: 8
+description: >-
+  If the client attempted to upload a file but the remote object already exists
+  at the destination and overwrites are not enabled.
 retryable: false
 
 ############################
@@ -149,14 +207,89 @@ retryable: true
 ---
 type: Transfer.StoppedTransfer
 code: 6001
-clientExitCode: 11
+clientExitCode: 9
 description: >-
   The client started transferring file(s) but it got cancelled by Pelican as stopped transferring data.
 retryable: true
 ---
 type: Transfer.SlowTransfer
 code: 6002
-clientExitCode: 11
+clientExitCode: 9
 description: >-
-  The client started transferring data but the transfer was slower than the minumum configured timeout rate.
+  The client started transferring data but the transfer was slower than the minimum configured timeout rate.
+retryable: true
+---
+type: Transfer.TimedOut
+code: 6003
+clientExitCode: 9
+description: >-
+  The client started transferring data but the transfer timed out.
+retryable: true
+---
+type: Transfer.HeaderTimeout
+code: 6004
+clientExitCode: 9
+description: >-
+  The client attempted to contact the server but timed out waiting for response headers.
+  This indicates the server did not respond before the header timeout threshold.
+retryable: true
+---
+type: Transfer.DirectorTimeout
+code: 6005
+clientExitCode: 9
+description: >-
+  The client timed out while querying the director for namespace information.
+  This indicates the director did not respond before the timeout threshold.
+retryable: true
+---
+type: Transfer.ChecksumMismatch
+code: 6006
+clientExitCode: 9
+description: >-
+  The client successfully transferred the file but the checksum computed by the client
+  did not match the checksum reported by the server.
+retryable: true
+---
+type: Transfer.ChecksumMissing
+code: 6007
+clientExitCode: 9
+description: >-
+  The client required checksum verification but the server did not provide any
+  checksum information or only provided unsupported algorithms.
+retryable: true
+---
+type: Transfer.OriginUnresponsive
+code: 6008
+clientExitCode: 9
+description: >-
+  A cache refused to admit the upstream fetch because the origin has accepted
+  connections but is not delivering data (the origin appears unresponsive). The
+  cache shed the request to keep its worker pool available for healthy origins.
+  The Retry-After hint is surfaced on the client's typed throttle error for
+  external retriers to honor; the Pelican client itself does not sleep on it.
+retryable: true
+---
+type: Transfer.OriginSlow
+code: 6009
+clientExitCode: 9
+description: >-
+  A cache refused to admit the upstream fetch because the origin is transferring
+  data but is already holding its fair share of the cache's worker pool. The
+  cache shed the request to keep the pool available for other origins. The
+  Retry-After hint is surfaced on the client's typed throttle error for external
+  retriers to honor; the Pelican client itself does not sleep on it.
+retryable: true
+---
+type: Transfer.CacheOverloaded
+code: 6010
+clientExitCode: 9
+description: >-
+  A server rejected the request because it was at capacity. When a cache's fair
+  scheduler reports this reason, its global pending buffer was full and the
+  cache is saturated across all the origins it serves rather than being held up
+  by any single one of them. This is also the generic classification for a 429
+  that carries no more specific reason, including one from a Pelican service
+  other than a cache. The Retry-After hint is surfaced on the client's typed
+  throttle error for external retriers to honor; the Pelican client itself does
+  not sleep on it.
 retryable: true

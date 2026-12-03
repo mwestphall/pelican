@@ -16,7 +16,7 @@
  *
  ***************************************************************/
 
-import { ChartData, ChartDataset } from 'chart.js';
+import { ChartDataset } from 'chart.js';
 
 import { DateTime, Duration } from 'luxon';
 import { TypeOrTypeFunction } from '@/helpers/util';
@@ -37,12 +37,12 @@ export interface SuccessResponse<T extends ResponseData> {
   data: T;
 }
 
-interface VectorResult {
+export interface VectorResult {
   metric: Record<string, string>;
   value: DataTuple;
 }
 
-interface MatrixResult {
+export interface MatrixResult {
   metric: Record<string, string>;
   values: DataTuple[];
 }
@@ -274,4 +274,98 @@ export const replaceQueryParameters = (
     }
   });
   return q;
+};
+
+/** Takes a prometheus response and fills in null values with 0 */
+export const fillMatrixNulls = (
+  defaultValue: any,
+  data: MatrixResponseData
+): MatrixResponseData => {
+  let longestIndex = 0;
+  let longestLength = 0;
+  data.result.forEach((result, index) => {
+    let values = result.values;
+    if (values.length > longestLength) {
+      longestLength = values.length;
+      longestIndex = index;
+    }
+  });
+
+  let longestValues = data.result[longestIndex].values;
+  let timeKeys = longestValues.map((value) => value[0]);
+
+  // Fill in the null values with 0 for the times that are missing otherwise
+  data.result.forEach((result) => {
+    result.values = fillArrayNulls(defaultValue, timeKeys, result.values);
+  });
+
+  return data;
+};
+
+export const fillArrayNulls = (
+  defaultValue: any,
+  timeKeys: number[],
+  array: [number, string][]
+): [number, string][] => {
+  // If they are the same length there is nothing to be done
+  if (timeKeys.length == array.length) {
+    return array;
+  }
+
+  // Create an empty struct to be filled in by the partial array
+  let newStructure: Record<number, string> = {};
+  timeKeys.forEach((key) => {
+    newStructure[key] = defaultValue;
+  });
+
+  // Fill in the struct from the partial array
+  array.forEach(([key, value]) => {
+    newStructure[key] = value;
+  });
+
+  // Convert the struct back into an array
+  return Object.entries(newStructure).map(([key, value]) => {
+    return [parseInt(key), value];
+  });
+};
+
+/**
+ * Build a prometheus metric string from a metric name and a set of key value pairs
+ * Results in something like: metric{key1="value1",key2="value2"}
+ */
+export const buildMetric = (
+  metric: string,
+  args: Record<
+    string,
+    string | { comparator: '=' | '!='; value: string } | undefined
+  >
+) => {
+  // Verify the metric name is valid
+  if (!metric.match(/^[a-zA-Z_:][a-zA-Z0-9_:]*$/)) {
+    throw new Error(`Invalid metric name: ${metric}`);
+  }
+
+  // Verify the key names are valid
+  if (
+    !Object.keys(args).every((key) => key.match(/^[a-zA-Z_][a-zA-Z0-9_]*$/))
+  ) {
+    throw new Error(`Invalid key name in metric: ${metric}`);
+  }
+
+  const labels = Object.entries(args).reduce((acc: string[], [key, value]) => {
+    if (typeof value === 'string') {
+      acc.push(`${key}="${value}"`);
+    } else if (value === undefined) {
+    } else {
+      acc.push(`${key}${value.comparator}"${value.value}"`);
+    }
+    return acc;
+  }, []);
+
+  let labelString = '';
+  if (labels.length > 0) {
+    labelString = `{${labels.join(',')}}`;
+  }
+
+  return metric + labelString;
 };

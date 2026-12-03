@@ -2,31 +2,34 @@ import React, { useMemo } from 'react';
 
 import {
   AuthorizationTemplate,
-  CustomRegistrationField,
-  Duration,
-  Export,
-  GeoIPOverride,
-  Institution,
-  IPMapping,
-  Lot,
-  OIDCAuthenticationRequirement,
-  ParameterInputProps,
+  AuthorizationTemplateForm,
   BooleanField,
+  CustomRegistrationField,
+  CustomRegistrationFieldForm,
+  Duration,
   DurationField,
+  Export,
+  ExportForm,
+  GeoIPOverride,
+  GeoIPOverrideForm,
+  Institution,
+  InstitutionForm,
   IntegerField,
+  IPMapping,
+  IPMappingForm,
+  ObjectField,
+  OIDCAuthenticationRequirement,
+  OIDCAuthenticationRequirementForm,
+  ParameterInputProps,
+  PolicyDefinition,
+  PolicyDefinitionForm,
+  TieringTarget,
+  TieringTargetForm,
+  StorageDir,
+  StorageDirForm,
   StringField,
   StringSliceField,
-  CustomRegistrationFieldForm,
-  ExportForm,
-  ObjectField,
-  GeoIPOverrideForm,
-  InstitutionForm,
-  OIDCAuthenticationRequirementForm,
-  LotForm,
-  IPMappingForm,
-  AuthorizationTemplateForm,
 } from '@/components/configuration';
-import { buildPatch } from '@/components/configuration/util';
 import { LoadingField } from '@/components/configuration/Fields/LoadingField';
 
 const Field = ({
@@ -40,7 +43,7 @@ const Field = ({
     return <T,>(value: T) => {
       return onChange({ [name]: value });
     };
-  }, [value, name, onChange]);
+  }, [name, onChange]);
 
   // If the value is undefined then return loading field
   if (value === undefined) {
@@ -110,6 +113,15 @@ const Field = ({
           onChange={handleChange<number>}
           name={name}
           value={value as number}
+        />
+      );
+    case 'byterate':
+      return (
+        <StringField
+          focused={focused}
+          onChange={handleChange<string>}
+          name={name}
+          value={value as string}
         />
       );
     case 'object':
@@ -190,24 +202,49 @@ const Field = ({
               keyGetter={(v) => v.federationprefix}
             />
           );
-        case 'Lots':
+        case 'PolicyDefinitions':
           return (
             <ObjectField
               focused={focused}
-              onChange={handleChange<Lot[]>}
+              onChange={handleChange<PolicyDefinition[]>}
               name={name}
-              value={value as Lot[]}
-              Form={LotForm}
-              keyGetter={(v) => v.lotname}
+              value={value as PolicyDefinition[]}
+              Form={PolicyDefinitionForm}
+              keyGetter={(v) => v.policyname}
+            />
+          );
+        // Origin.PStoreStorageDirs takes the same shape as
+        // LocalCache.StorageDirs, so it reuses the same form.
+        case 'PStoreStorageDirs':
+        case 'StorageDirs':
+          return (
+            <ObjectField
+              focused={focused}
+              onChange={handleChange<StorageDir[]>}
+              name={name}
+              value={value as StorageDir[]}
+              Form={StorageDirForm}
+              keyGetter={(v) => v.path}
+            />
+          );
+        case 'TieringTargets':
+          return (
+            <ObjectField
+              focused={focused}
+              onChange={handleChange<TieringTarget[]>}
+              name={name}
+              value={value as TieringTarget[]}
+              Form={TieringTargetForm}
+              keyGetter={(v) => v.providerurl || v.serviceurl + '/' + v.bucket}
             />
           );
         default:
-          console.log('Unknown type: ' + props.type);
+          console.error('Unknown type: ' + props.type);
       }
       break;
 
     default:
-      console.log('Unknown type: ' + props.type);
+      console.error('Unknown type: ' + props.type);
   }
 };
 

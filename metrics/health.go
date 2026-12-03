@@ -53,7 +53,9 @@ type (
 
 // HealthStatusEnum are stored as Prometheus values and internal struct
 const (
-	StatusCritical HealthStatusEnum = iota + 1
+	StatusShuttingDown HealthStatusEnum = iota + 1
+	StatusCritical
+	StatusDegraded
 	StatusWarning
 	StatusOK
 	StatusUnknown // Do not abuse this enum. Use others when possible
@@ -68,13 +70,26 @@ const statusIndexErrorMessage = "Error: status string index out of range"
 // i.e. For ""OriginCache_XRootD", it means this component is available at both
 // Origin and Cache. Please come up with the largest possible scope of the component
 const (
-	OriginCache_XRootD        HealthStatusComponent = "xrootd"
-	OriginCache_CMSD          HealthStatusComponent = "cmsd"
-	OriginCache_Federation    HealthStatusComponent = "federation" // Advertise to the director
-	OriginCache_Director      HealthStatusComponent = "director"   // File transfer tests with director
-	OriginCache_Registry      HealthStatusComponent = "registry"   // Register namespace at the registry
-	DirectorRegistry_Topology HealthStatusComponent = "topology"   // Fetch data from OSDF topology
-	Server_WebUI              HealthStatusComponent = "web-ui"
+	OriginCache_XRootD HealthStatusComponent = "xrootd"
+	// OriginCache_XRootDLiveness is reported by the probe that asks whether the local
+	// XRootD still answers new connections.  It is deliberately separate from
+	// OriginCache_XRootD: each slot holds whatever was written to it last, so a second
+	// writer with a different notion of "healthy" would overwrite the self-test's verdict
+	// -- a liveness "ok" masking a self-test "critical", or a liveness "warning"
+	// downgrading one.
+	OriginCache_XRootDLiveness HealthStatusComponent = "xrootd-liveness"
+	OriginCache_CMSD           HealthStatusComponent = "cmsd"
+	OriginCache_Federation     HealthStatusComponent = "federation" // Advertise to the director
+	OriginCache_Director       HealthStatusComponent = "director"   // File transfer tests with director
+	OriginCache_Registry       HealthStatusComponent = "registry"   // Register namespace at the registry
+	DirectorRegistry_Topology  HealthStatusComponent = "topology"   // Fetch data from OSDF topology
+	Server_WebUI               HealthStatusComponent = "web-ui"
+	OriginCache_IOConcurrency  HealthStatusComponent = "IO-concurrency"  // Keep track of whether or active requests are exceeding configured concurrency limits
+	Prometheus                 HealthStatusComponent = "prometheus"      // Prometheus server
+	OriginCache_ConfigUpdates  HealthStatusComponent = "config-updates"  // Track freshness of Authfile and scitokens.cfg
+	Server_StorageHealth       HealthStatusComponent = "storage"         // Monitor filesystem storage consumption
+	Origin_SSHBackend          HealthStatusComponent = "ssh-backend"     // SSH POSIXv2 backend connection status
+	Cache_TieringStorage       HealthStatusComponent = "tiering-storage" // Remote storage the V2 cache tiers objects to
 )
 
 var (
@@ -91,11 +106,30 @@ var (
 	}, []string{"component"})
 )
 
+func ParseHealthStatus(status string) HealthStatusEnum {
+	switch status {
+	case "critical":
+		return StatusCritical
+	case "shutting down":
+		return StatusShuttingDown
+	case "degraded":
+		return StatusDegraded
+	case "warning":
+		return StatusWarning
+	case "ok":
+		return StatusOK
+	case "unknown":
+		return StatusUnknown
+	default:
+		return StatusUnknown
+	}
+}
+
 // Unfortunately we don't have a better way to ensure the enum constants always have
 // matched string representation, so we will return "Error: status string index out of range"
 // as an indicator
 func (status HealthStatusEnum) String() string {
-	strings := [...]string{"critical", "warning", "ok", "unknown"}
+	strings := [...]string{"shutting down", "critical", "degraded", "warning", "ok", "unknown"}
 
 	if int(status) < 1 || int(status) > len(strings) {
 		return statusIndexErrorMessage
@@ -169,4 +203,33 @@ func GetComponentStatus(comp HealthStatusComponent) (status string, err error) {
 		return "", fmt.Errorf("wrong format of component status for component %s", comp.String())
 	}
 	return statusInt.Status.String(), nil
+}
+
+// ValidateComponentHealthAge checks the last update of a component and marks it critical
+// if the age exceeds maxAge. If the component has never been set, it will be marked critical.
+func ValidateComponentHealthAge(component HealthStatusComponent, maxAge time.Duration) {
+	if maxAge <= 0 {
+		return
+	}
+	val, ok := healthStatus.Load(component)
+	if !ok {
+		SetComponentHealthStatus(component, StatusCritical, "Component health status missing; marking as stale")
+		return
+	}
+	stat, ok := val.(componentStatusInternal)
+	if !ok {
+		SetComponentHealthStatus(component, StatusCritical, "Component health status invalid; marking as stale")
+		return
+	}
+	age := time.Since(stat.LastUpdate)
+	if age > maxAge {
+		SetComponentHealthStatus(component, StatusCritical, "Component health stale; last update "+age.String()+" ago")
+	}
+}
+
+// ResetHealthStatus drops all health metrics.
+func ResetHealthStatus() {
+	healthStatus.Clear()
+	PelicanHealthStatus.Reset()
+	PelicanHealthLastUpdate.Reset()
 }

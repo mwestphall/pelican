@@ -1,16 +1,21 @@
-import React, {
-  ComponentType,
-  FunctionComponent,
-  useMemo,
-  useState,
-  JSX,
-} from 'react';
-import { Box, Grid, Pagination, TextField, Typography } from '@mui/material';
+'use client';
+
+import React, { useMemo, useState } from 'react';
+import {
+  Box,
+  FormControl,
+  Grid,
+  InputLabel,
+  MenuItem,
+  Select,
+  TextField,
+} from '@mui/material';
+import semver from 'semver';
+
 import { DirectorCard, DirectorCardProps } from './';
-import { Server } from '@/index';
 import { BooleanToggleButton, CardList } from '@/components';
 import useFuse from '@/helpers/useFuse';
-import { ServerGeneral } from '@/types';
+import serverHasError from '@/helpers/serverHasError';
 
 interface DirectorCardListProps {
   data: Partial<DirectorCardProps>[];
@@ -28,6 +33,7 @@ export function DirectorCardList({ data, cardProps }: DirectorCardListProps) {
   const [serverDowntime, setServerDowntime] = useState<boolean | undefined>(
     undefined
   );
+  const [serverVersions, setServerVersions] = useState<string[]>([]);
 
   const searchedData = useFuse<Partial<DirectorCardProps>>(data, search);
 
@@ -48,49 +54,103 @@ export function DirectorCardList({ data, cardProps }: DirectorCardListProps) {
         (d) => d?.server?.filtered == serverDowntime
       );
     }
+    if (serverVersions.length > 0) {
+      filteredData = filteredData.filter(
+        (d) => d?.server?.version && serverVersions.includes(d.server.version)
+      );
+    }
     return filteredData;
-  }, [searchedData, search, serverError, pelicanServer, serverDowntime]);
+  }, [
+    searchedData,
+    serverError,
+    pelicanServer,
+    serverDowntime,
+    serverVersions,
+  ]);
+
+  const allServerVersions = useMemo(() => {
+    const semverVersions = new Set<string>();
+    const nonSemverVersions = new Set<string>();
+    data.forEach((d) => {
+      if (d.server?.version && semver.valid(d.server.version) !== null) {
+        semverVersions.add(d.server.version);
+      } else if (d.server?.version && semver.valid(d.server.version) === null) {
+        nonSemverVersions.add(d.server.version);
+      }
+    });
+
+    return [
+      ...semver.sort([...semverVersions]).reverse(),
+      ...[...nonSemverVersions].sort().reverse(),
+    ];
+  }, [data]);
 
   return (
     <Box>
       <Box sx={{ pb: 1 }}>
-        <TextField
-          size={'small'}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          label='Search'
-        />
         <Grid container spacing={1} pt={1}>
-          <Grid item>
+          <Grid>
+            <TextField
+              size={'small'}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              label='Search'
+            />
+          </Grid>
+          <Grid>
+            <FormControl sx={{ width: 200 }} size={'small'}>
+              <InputLabel id={'server-version-select-label'}>
+                Server Version
+              </InputLabel>
+              <Select
+                multiple
+                id={'server-version-select'}
+                value={serverVersions}
+                onChange={(e) => setServerVersions(e.target.value as string[])}
+                labelId={'server-version-select-label'}
+                label={'Server Version'}
+              >
+                {allServerVersions.map((version) => (
+                  <MenuItem key={version} value={version}>
+                    {version}
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+          </Grid>
+        </Grid>
+        <Grid container spacing={1} pt={1}>
+          <Grid>
             <BooleanToggleButton
               label={'Is Pelican Server'}
               value={pelicanServer}
               onChange={setPelicanServer}
             />
           </Grid>
-          <Grid item>
+          <Grid>
             <BooleanToggleButton
               label={'Has Error'}
               value={serverError}
               onChange={setServerError}
             />
           </Grid>
-          <Grid item>
+          <Grid>
             <BooleanToggleButton
-              label={'Is Disabled'}
+              label={'In Downtime'}
               value={serverDowntime}
               onChange={setServerDowntime}
             />
           </Grid>
         </Grid>
       </Box>
-      <CardList data={filteredData} Card={DirectorCard} cardProps={cardProps} />
+      <CardList
+        data={filteredData}
+        Card={DirectorCard}
+        cardProps={cardProps}
+        keyGetter={(o) => `${o.server.name}:${o.server.url}`}
+      />
     </Box>
   );
 }
-
-const serverHasError = (server?: ServerGeneral) => {
-  return server?.healthStatus === 'Error';
-};
 
 export default DirectorCardList;

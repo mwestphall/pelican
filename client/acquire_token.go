@@ -21,7 +21,6 @@ package client
 import (
 	"context"
 	"crypto/ecdsa"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -29,8 +28,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,11 +43,13 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/error_codes"
 	oauth2 "github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token"
 	"github.com/pelicanplatform/pelican/token_scopes"
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 type (
@@ -59,39 +62,90 @@ type (
 		Expiry   time.Time
 	}
 
+	// TokenProvider returns a token value, refreshing as needed.
+	// Implementations must be safe for concurrent use.
+	// See tokenGenerator for the standard implementation.
+	TokenProvider interface {
+		Get() (string, error)
+	}
+
+	// staticTokenProvider is a TokenProvider that always returns
+	// the same fixed token.  It is used for backward-compatibility
+	// when a caller has a plain string.
+	staticTokenProvider struct {
+		token string
+	}
+
 	// An object that can fetch an appropriate token for a given transfer.
 	//
 	// Thread-safe and will auto-renew the token throughout the lifetime
-	// of the process.
+	// of the process.  Satisfies the TokenProvider interface.
 	tokenGenerator struct {
-		DirResp       *server_structs.DirectorResponse
-		Destination   *pelican_url.PelicanURL
-		TokenLocation string
-		TokenName     string
-		IsWrite       bool
-		EnableAcquire bool
-		Token         atomic.Pointer[tokenInfo]
-		Iterator      *tokenContentIterator
-		Sync          *singleflight.Group
+		DirResp *server_structs.DirectorResponse
+		// tokenIsExplicit reports whether the caller named the credential to use
+		// (WithToken, or a token option on the transfer).  A caller who picked a
+		// credential does not want it silently replaced by one acquired from an
+		// issuer some object server named.
+		tokenIsExplicit bool
+		// namedObjServers are the object servers the user picked for this
+		// transfer (Client.PreferredCaches, -c, or WithCaches).  They are hosts
+		// the user named, so they may advise on credentials; see
+		// canApplyTokenHint.  Written once while the job is being built, read by
+		// the workers that run it.
+		namedObjServers         []*url.URL
+		Destination             *pelican_url.PelicanURL
+		TokenLocation           string
+		TokenName               string
+		Operation               config.TokenOperation
+		EnableAcquire           bool
+		nonInteractive          bool // if true, never fall back to interactive (device-code) acquisition
+		Token                   atomic.Pointer[tokenInfo]
+		Iterator                *tokenContentIterator
+		Sync                    *singleflight.Group
+		authFailureMu           sync.Mutex
+		consecutiveAuthFailures int
+		externalProvider        TokenProvider // optional external provider; if set, Get() delegates to it
 	}
 
 	// An object that iterates through the various possible tokens
 	tokenContentIterator struct {
-		Location      string
-		Name          string
-		CredLocations []string
-		Method        int
+		Location         string
+		Name             string
+		CredLocations    []string
+		Method           int
+		CurrentTokenPath string // Tracks the path of the current token being returned
 	}
 )
 
-func newTokenGenerator(dest *pelican_url.PelicanURL, dirResp *server_structs.DirectorResponse, isWrite bool, enableAcquire bool) *tokenGenerator {
+// StaticTokenProvider returns a TokenProvider that always yields the
+// given token string.  Useful when the caller has a fixed token and
+// does not need refresh logic.
+func StaticTokenProvider(token string) TokenProvider {
+	if token == "" {
+		return nil
+	}
+	return &staticTokenProvider{token: token}
+}
+
+func (s *staticTokenProvider) Get() (string, error) {
+	return s.token, nil
+}
+
+func newTokenGenerator(dest *pelican_url.PelicanURL, dirResp *server_structs.DirectorResponse, operation config.TokenOperation, enableAcquire bool) *tokenGenerator {
 	return &tokenGenerator{
 		DirResp:       dirResp,
 		Destination:   dest,
-		IsWrite:       isWrite,
+		Operation:     operation,
 		EnableAcquire: enableAcquire,
 		Sync:          new(singleflight.Group),
 	}
+}
+
+// NewTokenGenerator creates a token generator for the given destination and
+// operation.  This is the exported entry point used by cmd/token.go; most
+// internal callers should use the unexported newTokenGenerator.
+func NewTokenGenerator(dest *pelican_url.PelicanURL, dirResp *server_structs.DirectorResponse, operation config.TokenOperation, enableAcquire bool) *tokenGenerator {
+	return newTokenGenerator(dest, dirResp, operation, enableAcquire)
 }
 
 func newTokenContentIterator(loc string, name string) *tokenContentIterator {
@@ -114,6 +168,13 @@ func (tg *tokenGenerator) SetTokenName(name string) {
 	tg.TokenName = name
 }
 
+// SetExternalProvider configures an external TokenProvider that
+// the generator delegates to on every Get() call.  This bypasses
+// the built-in token acquisition logic entirely.
+func (tg *tokenGenerator) SetExternalProvider(provider TokenProvider) {
+	tg.externalProvider = provider
+}
+
 // Force the use of a specific token for the lifetime of the generator
 func (tg *tokenGenerator) SetToken(contents string) {
 	info := tokenInfo{
@@ -121,33 +182,217 @@ func (tg *tokenGenerator) SetToken(contents string) {
 		Expiry:   time.Now().Add(100 * 365 * 24 * time.Hour), // 100 years should be enough for "forever"
 	}
 	tg.Token.Store(&info)
+	// An empty value names no credential, so it does not count as the caller
+	// having chosen one; WithToken("") must not quietly disable token hints.
+	if contents != "" {
+		tg.tokenIsExplicit = true
+	}
 }
 
-// Read a token from a file; ensure
-func getTokenFromFile(tokenLocation string) (string, error) {
-	//Read in the JSON
-	log.Debug("Opening token file: " + tokenLocation)
-	tokenContents, err := os.ReadFile(tokenLocation)
+// cacheToken records a credential that an endpoint has just accepted, so the
+// rest of the job -- the sibling files sharing this generator, and the checksum
+// request that follows a completed download -- reuses it instead of acquiring
+// one of its own.  The credential is stored under its own expiry, not pinned
+// like SetToken's.
+func (tg *tokenGenerator) cacheToken(contents string) {
+	if tg == nil || contents == "" {
+		return
+	}
+	_, expiry := tokenIsValid(contents)
+	tg.Token.Store(&tokenInfo{Contents: contents, Expiry: expiry})
+}
+
+// SetDirectorResponse records the authorization metadata gathered for this
+// transfer, whether a director supplied it or the object server answered for
+// itself.  Which one it was does not decide whether a later token hint may be
+// acted on; see canApplyTokenHint.
+func (tg *tokenGenerator) SetDirectorResponse(dirResp *server_structs.DirectorResponse) {
+	tg.DirResp = dirResp
+}
+
+// canApplyTokenHint reports whether this generator may act on the token hints
+// that objectServer returned alongside a rejection.
+//
+// A hint feeds credential acquisition: honoring the wrong one lets a server
+// choose the issuer a client authenticates against, which can mean posting a
+// stored refresh token to that issuer, registering an OAuth client with it, or
+// showing the user an interactive login prompt it controls.
+//
+// A client may take credential advice only from a host its user named.  The
+// host in the pelican:// URL is such a host: it serves the discovery document,
+// which names the director, the JWKS, and the issuers, so everything the client
+// goes on to believe about the federation already rests on it, and Pelican
+// assumes throughout that the host a user typed is not compromised.  A claim it
+// makes about its own namespaces therefore asks the client to believe nothing
+// it has not already staked the federation on.
+//
+// A host the client was merely *sent* to is not named in that sense.  A cache a
+// director selected, or an HTTP redirect target, holds only trust delegated by
+// someone else, and its hints are refused however plausible they look.
+//
+// The distinction is who chose the host, not whether a director exists.  A cache
+// the user selected themselves -- Client.PreferredCaches, -c, or the caches a
+// caller handed this transfer -- is named as squarely as the URL's host: the
+// user sent their request there on purpose, and having done so, they are asking
+// what that cache says about what it will accept.  A cache a director picked out
+// of the same list is not, and stays refused.
+func (tg *tokenGenerator) canApplyTokenHint(objectServer *url.URL) bool {
+	if tg == nil || objectServer == nil || tg.Destination == nil {
+		return false
+	}
+	// A caller who named a credential, or who supplies its own, is not asking
+	// to be advised.
+	if tg.tokenIsExplicit || tg.externalProvider != nil {
+		return false
+	}
+	// The discovery endpoint is the host from the user's pelican:// URL: see
+	// pelican_url, which overwrites whatever a discovery document claims with
+	// the host actually contacted, so a document cannot nominate a third party
+	// as the trust anchor.
+	//
+	// Scheme is compared along with host: the assumption is about a host
+	// reached the way the user asked to reach it, and a plaintext endpoint is
+	// not that for an https discovery host.
+	if discovery, err := url.Parse(tg.Destination.FedInfo.DiscoveryEndpoint); err == nil &&
+		discovery.Host != "" &&
+		strings.EqualFold(discovery.Host, objectServer.Host) &&
+		strings.EqualFold(discovery.Scheme, objectServer.Scheme) {
+		return true
+	}
+	for _, named := range tg.namedObjServers {
+		if namesEndpoint(named, objectServer) {
+			return true
+		}
+	}
+	return false
+}
+
+// namesEndpoint reports whether named -- an object server the user picked --
+// refers to the endpoint that just answered.
+//
+// Host must match exactly (port included): a cache on another port is another
+// service.  A user who wrote a scheme gets that scheme, so advice arriving in
+// the clear from a host they named as https is not from the host they named.  A
+// bare hostname commits to nothing and takes whatever scheme the transfer
+// settled on -- https whenever the namespace wants a token, which is the only
+// case a hint is acted on.
+func namesEndpoint(named, endpoint *url.URL) bool {
+	if named == nil || endpoint == nil || endpoint.Host == "" {
+		return false
+	}
+	host, scheme := named.Host, named.Scheme
+	if host == "" {
+		// A preferred cache may be written as a bare hostname, with or without
+		// a port, which url.Parse leaves anywhere but Host.  That is the form
+		// generateTransferDetails resolves into a host, so read it the same way
+		// rather than refusing the entry the transfer went on to use.
+		host, scheme = named.String(), ""
+	}
+	if !strings.EqualFold(host, endpoint.Host) {
+		return false
+	}
+	return scheme == "" || strings.EqualFold(scheme, endpoint.Scheme)
+}
+
+// setNamedObjServers records the object servers the user picked for this
+// transfer, whose token hints it may then act on.  Called while the job is
+// being built, before any worker reads them.
+func (tg *tokenGenerator) setNamedObjServers(servers []*url.URL) {
+	if tg == nil {
+		return
+	}
+	tg.namedObjServers = servers
+}
+
+// withTokenHint returns a generator that acquires a credential according to the
+// token hints an object server returned, leaving the receiver untouched.
+//
+// The receiver is shared by every file in a transfer job and read concurrently
+// by the job's workers, so neither the hint -- which is specific to one attempt
+// against one endpoint -- nor the fields the receiver mutates while serving
+// those workers may be copied out of it.  In particular TokenName is assigned
+// inside getToken under the receiver's singleflight, so the derived generator
+// leaves it empty and recomputes it from Destination.
+func (tg *tokenGenerator) withTokenHint(dirResp *server_structs.DirectorResponse) *tokenGenerator {
+	return &tokenGenerator{
+		DirResp:        dirResp,
+		Destination:    tg.Destination,
+		TokenLocation:  tg.TokenLocation,
+		Operation:      tg.Operation,
+		EnableAcquire:  tg.EnableAcquire,
+		nonInteractive: tg.nonInteractive,
+		Sync:           new(singleflight.Group),
+	}
+}
+
+// tokenHintKey identifies a hint by what it asks the client to go and get, so
+// that two workers handed the same hint are recognized as wanting the same
+// credential.
+//
+// The issuers are sorted because nothing promises a server lists them in a
+// stable order, and the same set arriving two ways has to produce one key --
+// otherwise the coalescing in tokenForHint quietly stops working in exactly the
+// case it exists for, and a job acquires once per worker.
+func tokenHintKey(dirResp *server_structs.DirectorResponse) string {
+	issuers := make([]string, 0, len(dirResp.XPelTokGenHdr.Issuers))
+	for _, u := range dirResp.XPelTokGenHdr.Issuers {
+		if u != nil {
+			issuers = append(issuers, u.String())
+		}
+	}
+	sort.Strings(issuers)
+
+	var b strings.Builder
+	b.WriteString("hint:")
+	b.WriteString(dirResp.XPelNsHdr.Namespace)
+	for _, issuer := range issuers {
+		b.WriteString("|")
+		b.WriteString(issuer)
+	}
+	return b.String()
+}
+
+// tokenForHint obtains a credential matching a token hint.
+//
+// Every file in a transfer job shares the receiver, and a recursive transfer can
+// have many of them rejected at once.  Running the acquisition through the
+// job's singleflight -- under a key naming the hint rather than the empty key
+// getToken uses -- collapses that burst into one attempt, so a job does not
+// register an OAuth client, or raise an interactive login prompt, once per file.
+func (tg *tokenGenerator) tokenForHint(dirResp *server_structs.DirectorResponse) (string, error) {
+	contents, err, _ := tg.Sync.Do(tokenHintKey(dirResp), func() (interface{}, error) {
+		return tg.withTokenHint(dirResp).Get()
+	})
 	if err != nil {
-		log.Errorln("Error reading from token file:", err)
 		return "", err
 	}
+	token, _ := contents.(string)
+	return token, nil
+}
 
-	type tokenJson struct {
-		AccessKey string `json:"access_token"`
-		ExpiresIn int    `json:"expires_in"`
+func (tg *tokenGenerator) recordAuthFailure(statusCode int) (bool, error) {
+	tg.authFailureMu.Lock()
+	defer tg.authFailureMu.Unlock()
+
+	// Ensure any subsequent request fetches a fresh credential.
+	tg.Token.Store(nil)
+	tg.consecutiveAuthFailures++
+
+	// Retry up to 3 times before giving up
+	maxRetries := 3
+	if tg.consecutiveAuthFailures <= maxRetries {
+		return true, errors.Errorf("HTTP %d: the server refused the credential; the cached credential has been discarded",
+			statusCode)
 	}
 
-	tokenStr := strings.TrimSpace(string(tokenContents))
-	if len(tokenStr) > 0 && tokenStr[0] == '{' {
-		tokenParsed := tokenJson{}
-		if err := json.Unmarshal(tokenContents, &tokenParsed); err != nil {
-			log.Debugf("Unable to unmarshal file %s as JSON (assuming it is a token instead): %v", tokenLocation, err)
-			return tokenStr, nil
-		}
-		return tokenParsed.AccessKey, nil
-	}
-	return tokenStr, nil
+	return false, errors.Errorf("HTTP %d: authentication failed %d consecutive times, including with freshly acquired credentials",
+		statusCode, tg.consecutiveAuthFailures)
+}
+
+func (tg *tokenGenerator) recordAuthSuccess() {
+	tg.authFailureMu.Lock()
+	tg.consecutiveAuthFailures = 0
+	tg.authFailureMu.Unlock()
 }
 
 func (tci *tokenContentIterator) discoverHTCondorTokenLocations(tokenName string) (tokenLocations []string) {
@@ -211,7 +456,7 @@ func (tci *tokenContentIterator) discoverHTCondorTokenLocations(tokenName string
 
 func (tci *tokenContentIterator) next() (string, bool) {
 	/*
-		Search for the location of the authentiction token.  It can be set explicitly on the command line,
+		Search for the location of the authentication token.  It can be set explicitly on the command line,
 		with the environment variable "BEARER_TOKEN", or it can be searched in the standard HTCondor directory pointed
 		to by the environment variable "_CONDOR_CREDS".
 	*/
@@ -222,7 +467,8 @@ func (tci *tokenContentIterator) next() (string, bool) {
 			log.Debugln("Using API-specified token location", tci.Location)
 			if _, err := os.Stat(tci.Location); err != nil {
 				log.Warningln("Client was asked to read token from location", tci.Location, "but it is not readable:", err)
-			} else if jwtSerialized, err := getTokenFromFile(tci.Location); err == nil {
+			} else if jwtSerialized, err := utils.GetTokenFromFile(tci.Location); err == nil {
+				tci.CurrentTokenPath = tci.Location
 				return jwtSerialized, true
 			}
 		}
@@ -232,6 +478,7 @@ func (tci *tokenContentIterator) next() (string, bool) {
 		tci.Method += 1
 		if bearerToken, isBearerTokenSet := os.LookupEnv("BEARER_TOKEN"); isBearerTokenSet {
 			log.Debugln("Using token from BEARER_TOKEN environment variable")
+			tci.CurrentTokenPath = "BEARER_TOKEN"
 			return bearerToken, true
 		}
 		fallthrough
@@ -241,7 +488,8 @@ func (tci *tokenContentIterator) next() (string, bool) {
 			log.Debugln("Using token from BEARER_TOKEN_FILE environment variable")
 			if _, err := os.Stat(bearerTokenFile); err != nil {
 				log.Warningln("Environment variable BEARER_TOKEN_FILE is set, but file being point to does not exist:", err)
-			} else if jwtSerialized, err := getTokenFromFile(bearerTokenFile); err == nil {
+			} else if jwtSerialized, err := utils.GetTokenFromFile(bearerTokenFile); err == nil {
+				tci.CurrentTokenPath = bearerTokenFile
 				return jwtSerialized, true
 			}
 		}
@@ -254,7 +502,8 @@ func (tci *tokenContentIterator) next() (string, bool) {
 			tmpTokenPath := filepath.Join(xdgRuntimeDir, "bt_u"+strconv.Itoa(uid))
 			if _, err := os.Stat(tmpTokenPath); err == nil {
 				log.Debugln("Using token from XDG_RUNTIME_DIR")
-				if jwtSerialized, err := getTokenFromFile(tmpTokenPath); err == nil {
+				if jwtSerialized, err := utils.GetTokenFromFile(tmpTokenPath); err == nil {
+					tci.CurrentTokenPath = tmpTokenPath
 					return jwtSerialized, true
 				}
 			}
@@ -267,7 +516,8 @@ func (tci *tokenContentIterator) next() (string, bool) {
 		tmpTokenPath := "/tmp/bt_u" + strconv.Itoa(uid)
 		if _, err := os.Stat(tmpTokenPath); err == nil {
 			log.Debugln("Using token from", tmpTokenPath)
-			if jwtSerialized, err := getTokenFromFile(tmpTokenPath); err == nil {
+			if jwtSerialized, err := utils.GetTokenFromFile(tmpTokenPath); err == nil {
+				tci.CurrentTokenPath = tmpTokenPath
 				return jwtSerialized, true
 			}
 		}
@@ -279,8 +529,9 @@ func (tci *tokenContentIterator) next() (string, bool) {
 		if tokenFile, isTokenSet := os.LookupEnv("TOKEN"); isTokenSet {
 			if _, err := os.Stat(tokenFile); err != nil {
 				log.Warningln("Environment variable TOKEN is set, but file being point to does not exist:", err)
-			} else if jwtSerialized, err := getTokenFromFile(tokenFile); err == nil {
+			} else if jwtSerialized, err := utils.GetTokenFromFile(tokenFile); err == nil {
 				log.Debugln("Using token from TOKEN environment variable")
+				tci.CurrentTokenPath = tokenFile
 				return jwtSerialized, true
 			}
 		}
@@ -298,7 +549,8 @@ func (tci *tokenContentIterator) next() (string, bool) {
 				log.Debugln("Out of token locations to search")
 				return "", false
 			}
-			if jwtSerialized, err := getTokenFromFile(tci.CredLocations[idx]); err == nil {
+			if jwtSerialized, err := utils.GetTokenFromFile(tci.CredLocations[idx]); err == nil {
+				tci.CurrentTokenPath = tci.CredLocations[idx]
 				return jwtSerialized, true
 			}
 		}
@@ -321,16 +573,14 @@ func (tg *tokenGenerator) getToken() (token interface{}, err error) {
 	}
 
 	potentialTokens := make([]tokenInfo, 0)
+	var lastTokenLocation string
 
 	if tg.TokenName == "" {
 		tg.TokenName = tg.Destination.GetTokenName()
 	}
 
 	opts := config.TokenGenerationOpts{
-		Operation: config.TokenSharedRead,
-	}
-	if tg.IsWrite {
-		opts.Operation = config.TokenSharedWrite
+		Operation: tg.Operation,
 	}
 
 	if tg.Iterator == nil {
@@ -350,13 +600,22 @@ func (tg *tokenGenerator) getToken() (token interface{}, err error) {
 			return contents, nil
 		} else if contents != "" {
 			potentialTokens = append(potentialTokens, info)
+			// Track the location of the last token we found
+			if tg.Iterator.CurrentTokenPath != "" {
+				lastTokenLocation = tg.Iterator.CurrentTokenPath
+			}
 		}
 	}
 
 	// If _any_ potential token is found, even though it's not thought to be acceptable,
 	// return that instead of failing outright under the theory the user knows better.
 	if len(potentialTokens) > 0 {
-		log.Warningln("Using provided token even though it does not appear to be acceptable to perform transfer")
+		// Use the tracked location, or fall back to TokenLocation if available
+		tokenLoc := lastTokenLocation
+		if tokenLoc == "" {
+			tokenLoc = tg.TokenLocation
+		}
+		log.Warningf("Using provided token %q even though it does not appear to be acceptable to perform transfer", tokenLoc)
 		tg.Token.Store(&potentialTokens[0])
 		token = potentialTokens[0].Contents
 		err = nil
@@ -364,9 +623,10 @@ func (tg *tokenGenerator) getToken() (token interface{}, err error) {
 	}
 
 	if tg.EnableAcquire && tg.Destination != nil && tg.DirResp != nil {
-		opts := config.TokenGenerationOpts{Operation: config.TokenSharedRead}
-		if tg.IsWrite {
-			opts.Operation = config.TokenSharedWrite
+		opts := config.TokenGenerationOpts{
+			Operation:      tg.Operation,
+			DiscoveryURL:   tg.Destination.FedInfo.DiscoveryEndpoint,
+			NonInteractive: tg.nonInteractive,
 		}
 		var contents string
 		contents, err = AcquireToken(tg.Destination.GetRawUrl(), *tg.DirResp, opts)
@@ -384,23 +644,37 @@ func (tg *tokenGenerator) getToken() (token interface{}, err error) {
 		}
 		log.Errorln("Failed to generate a new authorization token for this transfer: ", err)
 		log.Errorln("This transfer requires authorization to complete and no token is available")
-		err = errors.Wrap(err, "failed to find or generate a token as required for "+tg.Destination.String())
+		err = error_codes.NewAuthorization_TokenNotFoundError(
+			errors.Wrap(err, "failed to find or generate a token as required for "+tg.Destination.String()),
+		)
 		return
 	}
 
 	log.Errorln("Credential is required, but currently missing")
-	return "", errors.New("credential is required for " + tg.Destination.String() + " but was not discovered")
+	return "", error_codes.NewAuthorization_TokenNotFoundError(
+		errors.New("credential is required for " + tg.Destination.String() + " but was not discovered"),
+	)
 }
 
 // Return the token contents associated with the generator
 //
 // Thread-safe
-func (tg *tokenGenerator) get() (token string, err error) {
+func (tg *tokenGenerator) Get() (token string, err error) {
+	// If an external provider is configured, delegate entirely to it.
+	if tg.externalProvider != nil {
+		return tg.externalProvider.Get()
+	}
+
 	// First, see if the existing token is valid
 	info := tg.Token.Load()
 	if info != nil && time.Until(info.Expiry) > 0 && info.Contents != "" {
-		token = info.Contents
-		return
+		// if AcquireToken is enabled and the token is unacceptable, clear the cache and force a new token to be generated
+		if tg.EnableAcquire && tg.DirResp != nil && !tokenIsAcceptable(info.Contents, tg.Destination.Path, *tg.DirResp, config.TokenGenerationOpts{Operation: tg.Operation}) {
+			tg.Token.Store(nil) // clear the cache and force a new token to be generated
+			log.Debugln("Token is not acceptable; clearing cache")
+		} else {
+			return info.Contents, nil
+		}
 	}
 
 	// If not, always invoke the synchronized "Do".  It will
@@ -421,15 +695,60 @@ func (tg *tokenGenerator) get() (token string, err error) {
 // Given jwtSerialized, a serialized JWT, return whether or not the scopes
 // would authorize the given objectName based on the information in dirResp.
 func tokenIsAcceptable(jwtSerialized string, objectName string, dirResp server_structs.DirectorResponse, opts config.TokenGenerationOpts) bool {
-	tok, err := jwt.Parse([]byte(jwtSerialized), jwt.WithVerify(false), jwt.WithValidate(false))
+	tok, err := token.UnsafeParseClaims(jwtSerialized)
 	if err != nil {
-		log.Warningln("Failed to parse token:", err)
+		// token.UnsafeParseClaims disables claim validation (jwt.WithValidate(false)),
+		// so in practice err here is never jwt.ErrTokenExpired -- only a structurally
+		// malformed token lands in this branch. The expired-token check is kept anyway
+		// as a defensive guard in case UnsafeParseClaims's validation behavior ever
+		// changes; today it's unreachable, so this always logs at Warning.
+		if errors.Is(err, jwt.ErrTokenExpired()) {
+			log.Debugln("Failed to parse token:", err)
+		} else {
+			log.Warningln("Failed to parse token:", err)
+		}
 		return false
 	}
 
-	// For now, we'll accept any WLCG token
-	if wlcg_ver, present := tok.Get("wlcg.ver"); !present || wlcg_ver == nil {
+	// Accept either a WLCG token (wlcg.ver) or a SciToken (ver starting “scitokens:”)
+	var isWLCG, isSci bool
+
+	if wlcgVer, ok := tok.Get("wlcg.ver"); ok && wlcgVer != nil {
+		isWLCG = true
+	}
+	if ver, ok := tok.Get("ver"); ok {
+		// Based on the scitoken official docs(https://scitokens.org/technical_docs/Verification),
+		// the correct behavior for the `ver` claim is `scitoken:2.0` (singular). However, to maintain
+		// backward compatibility and typo tolerance, Pelican should keep accepting `scitokens:2.0` too.
+		// This implementation is inspired by the scitoken check in scitokens-cpp library.
+		if s, ok2 := ver.(string); ok2 && (strings.HasPrefix(s, "scitoken:2.0") || strings.HasPrefix(s, "scitokens:2.0")) {
+			isSci = true
+		}
+	}
+	if !isWLCG && !isSci {
 		return false
+	}
+
+	// Ensure the token issuer matches one of the issuers in the director response, if provided
+	if len(dirResp.XPelTokGenHdr.Issuers) > 0 {
+		issVal, ok := tok.Get("iss")
+		if !ok {
+			return false
+		}
+		issStr, ok := issVal.(string)
+		if !ok {
+			return false
+		}
+		foundIssuer := false
+		for _, u := range dirResp.XPelTokGenHdr.Issuers {
+			if u != nil && issStr == u.String() {
+				foundIssuer = true
+				break
+			}
+		}
+		if !foundIssuer {
+			return false
+		}
 	}
 
 	osdfPathCleaned := path.Clean(objectName)
@@ -450,40 +769,146 @@ func tokenIsAcceptable(jwtSerialized string, objectName string, dirResp server_s
 		targetResource = path.Clean("/" + osdfPathCleaned[len(dirResp.XPelTokGenHdr.BasePaths[0]):])
 	}
 
-	scopes_iface, ok := tok.Get("scope")
+	scopesIface, ok := tok.Get("scope")
 	if !ok {
 		return false
 	}
-	if scopes, ok := scopes_iface.(string); ok {
-		acceptableScope := false
-		for _, scope := range strings.Split(scopes, " ") {
-			scope_info := strings.Split(scope, ":")
-			scopeOK := false
-			if (opts.Operation == config.TokenWrite || opts.Operation == config.TokenSharedWrite) && (scope_info[0] == "storage.modify" || scope_info[0] == "storage.create") {
-				scopeOK = true
-			} else if scope_info[0] == "storage.read" {
-				scopeOK = true
-			}
-			if !scopeOK {
-				continue
-			}
+	scopes, ok := scopesIface.(string)
+	if !ok {
+		return false
+	}
 
-			if len(scope_info) == 1 {
-				acceptableScope = true
-				break
-			}
-			// Shared URLs must have exact matches; otherwise, prefix matching is acceptable.
-			if ((opts.Operation == config.TokenSharedWrite || opts.Operation == config.TokenSharedRead) && (targetResource == scope_info[1])) ||
-				strings.HasPrefix(targetResource, scope_info[1]) {
-				acceptableScope = true
-				break
-			}
+	return hasAcceptableScope(scopes, isWLCG, isSci, targetResource, opts)
+}
+
+// parseScope splits a scope string into authorization and resource parts.
+// If no colon is present, returns the entire scope as authz with empty resource.
+func parseScope(scope string) (authz, resource string, hasResource bool) {
+	parts := strings.SplitN(scope, ":", 2)
+	if len(parts) == 1 {
+		return parts[0], "", false
+	}
+	return parts[0], parts[1], true
+}
+
+// hasAcceptableScope checks whether the space-separated scope string satisfies
+// ALL operation requirements. For multi-operation requests (e.g. Read+Write),
+// each operation must be independently satisfied by at least one scope.
+func hasAcceptableScope(scopes string, isWLCG, isSci bool, targetResource string, opts config.TokenGenerationOpts) bool {
+	// Build a requirement for each distinct operation type requested.
+	type requirement struct {
+		check     func(authz string) bool
+		satisfied bool
+	}
+	var requirements []*requirement
+
+	if opts.Operation.IsEnabled(config.TokenRead) || opts.Operation.IsEnabled(config.TokenSharedRead) || opts.Operation.IsEnabled(config.TokenList) {
+		requirements = append(requirements, &requirement{
+			check: func(authz string) bool {
+				return (isWLCG && authz == token_scopes.Wlcg_Storage_Read.String()) ||
+					(isSci && authz == token_scopes.Scitokens_Read.String())
+			},
+		})
+	}
+	if opts.Operation.IsEnabled(config.TokenWrite) || opts.Operation.IsEnabled(config.TokenSharedWrite) {
+		requirements = append(requirements, &requirement{
+			check: func(authz string) bool {
+				return (isWLCG && (authz == token_scopes.Wlcg_Storage_Modify.String() || authz == token_scopes.Wlcg_Storage_Create.String())) ||
+					(isSci && authz == token_scopes.Scitokens_Write.String())
+			},
+		})
+	}
+	if opts.Operation.IsEnabled(config.TokenDelete) {
+		requirements = append(requirements, &requirement{
+			check: func(authz string) bool {
+				return (isWLCG && authz == token_scopes.Wlcg_Storage_Modify.String()) ||
+					(isSci && authz == token_scopes.Scitokens_Write.String())
+			},
+		})
+	}
+
+	// If no operations are requested, there is nothing to validate against.
+	if len(requirements) == 0 {
+		return false
+	}
+
+	for _, scope := range strings.Fields(scopes) {
+		authz, resource, hasResource := parseScope(scope)
+		if authz == "" {
+			continue
 		}
-		if acceptableScope {
-			return true
+
+		// Check resource path: if the scope has a resource, it must match.
+		if hasResource && !matchesResource(targetResource, resource, opts.Operation) {
+			continue
+		}
+
+		// Mark any requirement whose authz predicate matches.
+		for _, req := range requirements {
+			if !req.satisfied && req.check(authz) {
+				req.satisfied = true
+			}
 		}
 	}
-	return false
+
+	// All requirements must be satisfied.
+	for _, req := range requirements {
+		if !req.satisfied {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesResource checks if the target resource matches the scope resource.
+// For shared URLs, exact matches are preferred, but prefix matching is also acceptable.
+func matchesResource(targetResource, scopeResource string, operation config.TokenOperation) bool {
+	isSharedOperation := operation.IsEnabled(config.TokenSharedWrite) || operation.IsEnabled(config.TokenSharedRead)
+
+	// Normalize paths for comparison: remove trailing slashes (except for root "/")
+	// A scope like "/gluex/" should match both "/gluex/something" and "/gluex"
+	targetNorm := targetResource
+	if len(targetNorm) > 1 && strings.HasSuffix(targetNorm, "/") {
+		targetNorm = strings.TrimSuffix(targetNorm, "/")
+	}
+	scopeNorm := scopeResource
+	if len(scopeNorm) > 1 && strings.HasSuffix(scopeNorm, "/") {
+		scopeNorm = strings.TrimSuffix(scopeNorm, "/")
+	}
+
+	// For shared operations, exact match on normalized paths is required.
+	// For non-shared operations, prefix matching is acceptable.
+	if isSharedOperation {
+		return targetNorm == scopeNorm
+	}
+	return strings.HasPrefix(targetResource, scopeResource) ||
+		strings.HasPrefix(targetNorm, scopeNorm)
+}
+
+func isValidWLCGScope(authz string, operation config.TokenOperation) bool {
+	switch {
+	case operation.IsEnabled(config.TokenWrite) || operation.IsEnabled(config.TokenSharedWrite):
+		return authz == token_scopes.Wlcg_Storage_Modify.String() || authz == token_scopes.Wlcg_Storage_Create.String()
+	case operation.IsEnabled(config.TokenDelete):
+		return authz == token_scopes.Wlcg_Storage_Modify.String()
+	case operation.IsEnabled(config.TokenRead) || operation.IsEnabled(config.TokenSharedRead):
+		return authz == token_scopes.Wlcg_Storage_Read.String()
+	default:
+		return false
+	}
+}
+
+func isValidSciScope(authz string, operation config.TokenOperation) bool {
+	switch {
+	case operation.IsEnabled(config.TokenWrite) || operation.IsEnabled(config.TokenSharedWrite):
+		return authz == token_scopes.Scitokens_Write.String()
+	case operation.IsEnabled(config.TokenDelete):
+		return authz == token_scopes.Scitokens_Write.String()
+	case operation.IsEnabled(config.TokenRead) || operation.IsEnabled(config.TokenSharedRead):
+		return authz == token_scopes.Scitokens_Read.String()
+	default:
+		return false
+	}
 }
 
 // Return whether the JWT represented by jwtSerialized is valid.
@@ -493,15 +918,48 @@ func tokenIsAcceptable(jwtSerialized string, objectName string, dirResp server_s
 //
 // If valid, then the function also returns the expiration time.
 func tokenIsValid(jwtSerialized string) (valid bool, expiry time.Time) {
-	token, err := jwt.Parse([]byte(jwtSerialized), jwt.WithVerify(false))
+	tok, err := token.UnsafeParseClaims(jwtSerialized)
 	if err != nil {
-		log.Warningln("Failed to parse token:", err)
+		// token.UnsafeParseClaims disables claim validation (jwt.WithValidate(false)),
+		// so err here is never jwt.ErrTokenExpired in practice -- only a structurally
+		// malformed token reaches this branch (the real exp check happens below, via
+		// jwt.Validate). Kept as a defensive guard in case UnsafeParseClaims's
+		// validation behavior ever changes; today it's unreachable, so this always
+		// logs at Warning.
+		if errors.Is(err, jwt.ErrTokenExpired()) {
+			log.Debugln("Failed to parse token:", err) // Only convert to debug message if it's indeed an expired token
+		} else {
+			log.Warningln("Failed to parse token:", err)
+		}
 		return
 	}
 
+	// Zero-skew validation is intentional here.
+	// Applying a leeway could allow the client to reuse a token
+	// that is just about to expire
+	// and might already be rejected by the server.
+	if err := jwt.Validate(tok); err != nil {
+		// Only report expired token in debug mode. It's very common.
+		// Report it every time as a warning message may scare users.
+		if errors.Is(err, jwt.ErrTokenExpired()) {
+			log.Debugln("Token is invalid:", err)
+		} else {
+			log.Warningln("Token is invalid:", err)
+		}
+		return false, tok.Expiration()
+	}
+
 	valid = true
-	expiry = token.Expiration()
+	expiry = tok.Expiration()
 	return
+}
+
+func tokenIsExpired(jwtSerialized string) (expired bool, expiry time.Time, err error) {
+	tok, err := token.UnsafeParseClaims(jwtSerialized)
+	if err != nil {
+		return
+	}
+	return tok.Expiration().Before(time.Now()), tok.Expiration(), nil
 }
 
 func registerClient(dirResp server_structs.DirectorResponse) (*config.PrefixEntry, error) {
@@ -518,13 +976,13 @@ func registerClient(dirResp server_structs.DirectorResponse) (*config.PrefixEntr
 		return nil, errors.Errorf("issuer %s does not support dynamic client registration", issuerUrl)
 	}
 
+	scopes := []string{"offline_access", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"}
 	drcp := oauth2.DCRPConfig{ClientRegistrationEndpointURL: issuer.RegistrationURL, Transport: config.GetTransport(), Metadata: oauth2.Metadata{
-		RedirectURIs:            []string{"https://localhost/osdf-client"},
 		TokenEndpointAuthMethod: "client_secret_basic",
 		GrantTypes:              []string{"refresh_token", "urn:ietf:params:oauth:grant-type:device_code"},
 		ResponseTypes:           []string{"code"},
 		ClientName:              "OSDF Command Line Client",
-		Scopes:                  []string{"offline_access", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"},
+		Scopes:                  scopes,
 	}}
 
 	resp, err := drcp.Register()
@@ -532,15 +990,69 @@ func registerClient(dirResp server_structs.DirectorResponse) (*config.PrefixEntr
 		return nil, err
 	}
 	newEntry := config.PrefixEntry{
-		Prefix:       dirResp.XPelNsHdr.Namespace,
-		ClientID:     resp.ClientID,
-		ClientSecret: resp.ClientSecret,
+		Prefix: dirResp.XPelNsHdr.Namespace,
+		ClientRegistration: config.ClientRegistration{
+			ClientID:                resp.ClientID,
+			ClientSecret:            resp.ClientSecret,
+			ClientScopes:            scopes,
+			RegistrationAccessToken: resp.RegistrationAccessToken,
+			RegistrationClientURI:   resp.RegistrationClientURI,
+		},
 	}
 	return &newEntry, nil
 }
 
 // Given a URL and a director Response, attempt to acquire a valid
 // token for that URL.
+// refreshTokenEntry refreshes a single stored token in place using its prefix's
+// OAuth2 client registration and the given issuer's token endpoint. On success
+// it updates the entry's access token, expiration, and (when the issuer rotates
+// it) refresh token. It does NOT persist the change to disk. The OAuth2
+// refresh-token grant is non-interactive.
+func refreshTokenEntry(prefixEntry *config.PrefixEntry, tok *config.TokenEntry, issuer string) error {
+	if tok.RefreshToken == "" {
+		return errors.New("token has no refresh token")
+	}
+	issuerInfo, err := config.GetIssuerMetadata(issuer)
+	if err != nil {
+		return err
+	}
+	upstreamConfig := oauth2_upstream.Config{
+		ClientID:     prefixEntry.ClientID,
+		ClientSecret: prefixEntry.ClientSecret,
+		Endpoint: oauth2_upstream.Endpoint{
+			AuthURL:  issuerInfo.AuthURL,
+			TokenURL: issuerInfo.TokenURL,
+		},
+	}
+	upstreamToken := oauth2_upstream.Token{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		Expiry:       time.Unix(0, 0),
+	}
+	httpClient := &http.Client{Transport: config.GetTransport()}
+	ctx := context.WithValue(context.Background(), oauth2_upstream.HTTPClient, httpClient)
+	newToken, err := upstreamConfig.TokenSource(ctx, &upstreamToken).Token()
+	if err != nil {
+		return err
+	}
+	tok.AccessToken = newToken.AccessToken
+	// Some issuers omit expires_in on a refresh grant; golang.org/x/oauth2 then
+	// leaves Expiry as the zero time.Time, whose Unix() is a large negative
+	// number. The refresh loop reads that as "already expired" and would
+	// re-refresh this credential every cycle, hammering the issuer. Fall back to
+	// a conservative default lifetime so we refresh on a sane cadence instead.
+	if newToken.Expiry.IsZero() {
+		tok.Expiration = time.Now().Add(time.Hour).Unix()
+	} else {
+		tok.Expiration = newToken.Expiry.Unix()
+	}
+	if len(newToken.RefreshToken) != 0 {
+		tok.RefreshToken = newToken.RefreshToken
+	}
+	return nil
+}
+
 func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse, opts config.TokenGenerationOpts) (string, error) {
 
 	log.Debugln("Acquiring a token from configuration and OAuth2")
@@ -571,13 +1083,7 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 		return "", err
 	}
 
-	prefixIdx := -1
-	for idx, entry := range osdfConfig.OSDF.OauthClient {
-		if entry.Prefix == nsPrefix {
-			prefixIdx = idx
-			break
-		}
-	}
+	fc, prefixIdx := osdfConfig.FindOauthClient(opts.DiscoveryURL, nsPrefix)
 	var prefixEntry *config.PrefixEntry
 	newEntry := false
 	tryTokenGen := false
@@ -594,11 +1100,11 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 		if err != nil {
 			return "", err
 		}
-		osdfConfig.OSDF.OauthClient = append(osdfConfig.OSDF.OauthClient, *prefixEntry)
-		prefixEntry = &osdfConfig.OSDF.OauthClient[len(osdfConfig.OSDF.OauthClient)-1]
+		fc.OauthClient = append(fc.OauthClient, *prefixEntry)
+		prefixEntry = &fc.OauthClient[len(fc.OauthClient)-1]
 		newEntry = true
 	} else {
-		prefixEntry = &osdfConfig.OSDF.OauthClient[prefixIdx]
+		prefixEntry = &fc.OauthClient[prefixIdx]
 		if len(prefixEntry.ClientID) == 0 || len(prefixEntry.ClientSecret) == 0 {
 
 			// Similarly, here, generate a token before registering a new client.
@@ -613,74 +1119,46 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 			if err != nil {
 				return "", err
 			}
-			osdfConfig.OSDF.OauthClient[prefixIdx] = *prefixEntry
+			fc.OauthClient[prefixIdx] = *prefixEntry
 			newEntry = true
 		}
 	}
 	if newEntry {
-		if err = config.SaveConfigContents(&osdfConfig); err != nil {
+		if err = config.UpsertPrefixEntry(opts.DiscoveryURL, prefixEntry); err != nil {
 			log.Warningln("Failed to save new token to configuration file:", err)
 		}
 	}
 
-	// For now, a fairly useless token-selection algorithm - take the first in the list.
-	// In the future, we should:
-	// - Check scopes
-	var acceptableToken *config.TokenEntry = nil
-	acceptableUnexpiredToken := ""
-	for idx, token := range prefixEntry.Tokens {
-		if !tokenIsAcceptable(token.AccessToken, destination.Path, dirResp, opts) {
-			continue
+	// First search for an acceptable and unexpired token.
+	for _, token := range prefixEntry.Tokens {
+		if tokenIsAcceptable(token.AccessToken, destination.Path, dirResp, opts) {
+			if valid, _ := tokenIsValid(token.AccessToken); valid {
+				log.Debugln("Returning an unexpired token from cache")
+				return token.AccessToken, nil
+			}
 		}
-		if acceptableToken == nil {
-			acceptableToken = &prefixEntry.Tokens[idx]
-		} else if acceptableUnexpiredToken != "" {
-			// Both tokens are non-empty; let's use them
+	}
+
+	// If no acceptable and unexpired token is found, search for an acceptable token to refresh.
+	var tokenToRefresh *config.TokenEntry = nil
+	for idx, token := range prefixEntry.Tokens {
+		if tokenIsAcceptable(token.AccessToken, destination.Path, dirResp, opts) {
+			tokenToRefresh = &prefixEntry.Tokens[idx]
 			break
 		}
-		if valid, _ := tokenIsValid(token.AccessToken); valid {
-			acceptableUnexpiredToken = token.AccessToken
-		}
-	}
-	if len(acceptableUnexpiredToken) > 0 {
-		log.Debugln("Returning an unexpired token from cache")
-		return acceptableUnexpiredToken, nil
 	}
 
-	if acceptableToken != nil && len(acceptableToken.RefreshToken) > 0 {
-
+	if tokenToRefresh != nil {
 		// We have a reasonable token; let's try refreshing it.
-		upstreamToken := oauth2_upstream.Token{
-			AccessToken:  acceptableToken.AccessToken,
-			RefreshToken: acceptableToken.RefreshToken,
-			Expiry:       time.Unix(0, 0),
-		}
-		issuerInfo, err := config.GetIssuerMetadata(issuer)
-		if err == nil {
-			upstreamConfig := oauth2_upstream.Config{
-				ClientID:     prefixEntry.ClientID,
-				ClientSecret: prefixEntry.ClientSecret,
-				Endpoint: oauth2_upstream.Endpoint{
-					AuthURL:  issuerInfo.AuthURL,
-					TokenURL: issuerInfo.TokenURL,
-				}}
-			client := &http.Client{Transport: config.GetTransport()}
-			ctx := context.WithValue(context.Background(), oauth2_upstream.HTTPClient, client)
-			source := upstreamConfig.TokenSource(ctx, &upstreamToken)
-			newToken, err := source.Token()
-			if err != nil {
-				log.Warningln("Failed to renew an expired token:", err)
-			} else {
-				acceptableToken.AccessToken = newToken.AccessToken
-				acceptableToken.Expiration = newToken.Expiry.Unix()
-				if len(newToken.RefreshToken) != 0 {
-					acceptableToken.RefreshToken = newToken.RefreshToken
-				}
-				if err = config.SaveConfigContents(&osdfConfig); err != nil {
-					log.Warningln("Failed to save new token to configuration file:", err)
-				}
-				return newToken.AccessToken, nil
+		if err := refreshTokenEntry(prefixEntry, tokenToRefresh, issuer); err != nil {
+			// Only report expired token in debug mode. It's very common.
+			// Report it every time as a warning message may scare users.
+			log.Debugln("Failed to renew an expired token:", err)
+		} else {
+			if err = config.UpsertPrefixEntry(opts.DiscoveryURL, prefixEntry); err != nil {
+				log.Warningln("Failed to save new token to configuration file:", err)
 			}
+			return tokenToRefresh.AccessToken, nil
 		}
 	}
 
@@ -693,6 +1171,14 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 		}
 	}
 
+	// The only remaining option requires the interactive OAuth2 device-code
+	// flow. Callers without a controlling terminal (e.g. the client agent)
+	// set NonInteractive so we fail with an actionable error instead of
+	// blocking on a prompt the user will never see.
+	if opts.NonInteractive {
+		return "", error_codes.NewAuthorizationError(fmt.Errorf("no usable token in the wallet for %s and interactive acquisition is disabled; acquire credentials first (e.g. via the CLI)", destination.Path))
+	}
+
 	token, err := oauth2.AcquireToken(issuer, prefixEntry, dirResp, destination.Path, opts)
 	if errors.Is(err, oauth2.ErrUnknownClient) {
 		// We use anonymously-registered clients; OA4MP can periodically garbage collect these to prevent DoS
@@ -702,8 +1188,14 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 		if err != nil {
 			return "", errors.Wrap(err, "re-registration error (identity provider does not recognize our client)")
 		}
-		osdfConfig.OSDF.OauthClient[prefixIdx] = *prefixEntry
-		if err = config.SaveConfigContents(&osdfConfig); err != nil {
+		// prefixIdx is -1 when this prefix was freshly registered earlier in
+		// this call (it was appended, not found at an index); only update the
+		// in-memory slice in place when we have a real index. UpsertPrefixEntry
+		// persists by Prefix match in either case.
+		if prefixIdx >= 0 {
+			fc.OauthClient[prefixIdx] = *prefixEntry
+		}
+		if err = config.UpsertPrefixEntry(opts.DiscoveryURL, prefixEntry); err != nil {
 			log.Warningln("Failed to save new token to configuration file:", err)
 		}
 
@@ -714,10 +1206,22 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 		return "", err
 	}
 
+	if token == nil {
+		return "", fmt.Errorf("issuer %s returned an empty token response", issuer)
+	}
+
+	// At this point, we have a freshly acquired credential. tokenIsAcceptable can still fail only if:
+	//  - the token lacks the storage scope required for the requested operation; or
+	//  - the token is not valid for the director-provided namespace/base-path.
+	// Issuer mismatches are handled earlier by oauth2.AcquireToken and will not reach this check.
+	if !tokenIsAcceptable(token.AccessToken, destination.Path, dirResp, opts) {
+		return "", error_codes.NewAuthorizationError(fmt.Errorf("acquired token not valid for %s (missing scope or namespace/base-path mismatch)", destination.Path))
+	}
+
 	Tokens := &prefixEntry.Tokens
 	*Tokens = append(*Tokens, *token)
 
-	if err = config.SaveConfigContents(&osdfConfig); err != nil {
+	if err = config.UpsertPrefixEntry(opts.DiscoveryURL, prefixEntry); err != nil {
 		log.Warningln("Failed to save new token to configuration file:", err)
 	}
 
@@ -802,7 +1306,7 @@ func generateToken(destination *url.URL, dirResp server_structs.DirectorResponse
 		return
 	}
 
-	tc, err := token.NewTokenConfig(token.TokenProfileWLCG)
+	tc, err := token.NewTokenConfig(token.WlcgProfile{})
 	if err != nil {
 		return
 	}
@@ -810,16 +1314,32 @@ func generateToken(destination *url.URL, dirResp server_structs.DirectorResponse
 	tc.Issuer = issuer
 	tc.Lifetime = time.Hour
 	tc.Subject = "client_token"
-	ts := token_scopes.Storage_Read
-	if opts.Operation == config.TokenSharedWrite {
-		ts = token_scopes.Storage_Modify
-	}
-	if after, found := strings.CutPrefix(path.Clean(destination.Path), path.Clean(dirResp.XPelNsHdr.Namespace)); found {
-		tc.AddResourceScopes(token_scopes.NewResourceScope(ts, after))
-	} else {
+	scopes := []token_scopes.ResourceScope{}
+	base := path.Clean(dirResp.XPelNsHdr.Namespace)
+	dest := path.Clean(destination.Path)
+
+	after, found := strings.CutPrefix(dest, base)
+	if !found {
 		err = errors.New("Destination resource not inside director-provided namespace")
 		return
 	}
+
+	ops := []struct {
+		enabled bool
+		scope   token_scopes.TokenScope
+	}{
+		{opts.Operation.IsEnabled(config.TokenRead) || opts.Operation.IsEnabled(config.TokenSharedRead), token_scopes.Wlcg_Storage_Read},
+		{opts.Operation.IsEnabled(config.TokenWrite) || opts.Operation.IsEnabled(config.TokenSharedWrite), token_scopes.Wlcg_Storage_Create},
+		{opts.Operation.IsEnabled(config.TokenDelete), token_scopes.Wlcg_Storage_Modify},
+		{opts.Operation.IsEnabled(config.TokenList), token_scopes.Wlcg_Storage_Read},
+	}
+
+	for _, op := range ops {
+		if op.enabled {
+			scopes = append(scopes, token_scopes.NewResourceScope(op.scope, after))
+		}
+	}
+	tc.AddResourceScopes(scopes...)
 
 	err = key.Set("kid", keyId)
 	if err != nil {

@@ -17,14 +17,8 @@
  ***************************************************************/
 
 import * as React from 'react';
-import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
-import Input from '@mui/material/Input';
-import FilledInput from '@mui/material/FilledInput';
-import OutlinedInput from '@mui/material/OutlinedInput';
-import InputLabel from '@mui/material/InputLabel';
 import InputAdornment from '@mui/material/InputAdornment';
-import FormHelperText from '@mui/material/FormHelperText';
 import FormControl from '@mui/material/FormControl';
 import TextField from '@mui/material/TextField';
 import Visibility from '@mui/icons-material/Visibility';
@@ -51,16 +45,14 @@ export default function PasswordInput({
   };
 
   return (
-    <FormControl
-      sx={{ mt: 1, width: '50ch' }}
-      variant='outlined'
-      {...FormControlProps}
-    >
+    <FormControl sx={{ mt: 1 }} variant='outlined' {...FormControlProps}>
       <TextField
-        label='Password'
+        label='Admin Password'
         id='outlined-start-adornment'
         size={'small'}
-        sx={{ m: 1, width: '50ch' }}
+        sx={{ m: 1 }}
+        autoComplete={'current-password'}
+        name={'password'}
         type={showPassword ? 'text' : 'password'}
         {...TextFieldProps}
         InputProps={{

@@ -26,7 +26,7 @@ import (
 )
 
 func TestHealthStatusString(t *testing.T) {
-	expectedStrings := [...]string{"critical", "warning", "ok", "unknown"}
+	expectedStrings := [...]string{"shutting down", "critical", "degraded", "warning", "ok", "unknown"}
 
 	t.Run("health-status-string-handles-out-of-range-index", func(t *testing.T) {
 		invalidIndex := len(expectedStrings) + 1
@@ -35,4 +35,40 @@ func TestHealthStatusString(t *testing.T) {
 		}
 		require.Equal(t, statusIndexErrorMessage, HealthStatusEnum(invalidIndex).String())
 	})
+}
+
+func TestParseHealthStatus(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected HealthStatusEnum
+	}{
+		{"critical", StatusCritical},
+		{"shutting down", StatusShuttingDown},
+		{"degraded", StatusDegraded},
+		{"warning", StatusWarning},
+		{"ok", StatusOK},
+		{"unknown", StatusUnknown},
+		{"invalid", StatusUnknown},
+		{"", StatusUnknown},
+	}
+
+	for _, tt := range tests {
+		result := ParseHealthStatus(tt.input)
+		if result != tt.expected {
+			t.Errorf("ParseHealthStatus(%q) = %v, want %v", tt.input, result, tt.expected)
+		}
+	}
+}
+
+func TestResetHealthStatus(t *testing.T) {
+	SetComponentHealthStatus(OriginCache_XRootD, StatusShuttingDown, "left behind by an earlier server")
+	SetComponentHealthStatus(OriginCache_Federation, StatusOK, "")
+	require.Equal(t, StatusShuttingDown.String(), GetHealthStatus().OverallStatus)
+
+	ResetHealthStatus()
+
+	_, err := GetComponentStatus(OriginCache_XRootD)
+	assert.Error(t, err, "a reset must forget every component")
+	assert.Empty(t, GetHealthStatus().ComponentStatus)
+	assert.Equal(t, StatusUnknown.String(), GetHealthStatus().OverallStatus)
 }

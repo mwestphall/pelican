@@ -1,6 +1,8 @@
+//go:build server
+
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -29,7 +31,7 @@ import (
 func TestParseClaimsToTokenConfig(t *testing.T) {
 	// Should parse basic fields correctly
 	claims := []string{"aud=foo", "scope=baz", "ver=1.0", "iss=http://random.org"}
-	tokenConfig, err := parseClaimsToTokenConfig(token.TokenProfileWLCG.String(), claims)
+	tokenConfig, err := parseClaimsToTokenConfig(token.WlcgProfile{}.String(), claims)
 	assert.NoError(t, err)
 	assert.Equal(t, "http://random.org", tokenConfig.Issuer)
 	assert.Equal(t, []string{"foo"}, tokenConfig.GetAudiences())
@@ -38,7 +40,7 @@ func TestParseClaimsToTokenConfig(t *testing.T) {
 
 	// Give it something valid
 	claims = []string{"foo=boo", "bar=baz"}
-	tokenConfig, err = parseClaimsToTokenConfig(token.TokenProfileWLCG.String(), claims)
+	tokenConfig, err = parseClaimsToTokenConfig(token.WlcgProfile{}.String(), claims)
 	assert.NoError(t, err)
 	assert.Equal(t, "boo", tokenConfig.Claims["foo"])
 	assert.Equal(t, "baz", tokenConfig.Claims["bar"])
@@ -46,14 +48,14 @@ func TestParseClaimsToTokenConfig(t *testing.T) {
 
 	// Give it something with multiple of the same claim key
 	claims = []string{"foo=boo", "foo=baz"}
-	tokenConfig, err = parseClaimsToTokenConfig(token.TokenProfileWLCG.String(), claims)
+	tokenConfig, err = parseClaimsToTokenConfig(token.WlcgProfile{}.String(), claims)
 	assert.NoError(t, err)
 	assert.Equal(t, "boo baz", tokenConfig.Claims["foo"])
 	assert.Equal(t, 1, len(tokenConfig.Claims))
 
 	// Give it something without = delimiter
 	claims = []string{"foo=boo", "barbaz"}
-	_, err = parseClaimsToTokenConfig(token.TokenProfileWLCG.String(), claims)
+	_, err = parseClaimsToTokenConfig(token.WlcgProfile{}.String(), claims)
 	assert.EqualError(t, err, "The claim 'barbaz' is invalid. Did you forget an '='?")
 }
 

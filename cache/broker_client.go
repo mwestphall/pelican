@@ -26,17 +26,23 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"syscall"
 
+	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/broker"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_structs"
 )
 
 type (
@@ -121,7 +127,7 @@ func handleRequest(ctx context.Context, xrdConn net.Conn) {
 			sendXrootdError(xrdConn, errStr)
 			return
 		}
-		newConn, err := broker.ConnectToOrigin(ctx, xrdReq.BrokerURL, xrdReq.Prefix, xrdReq.OriginName)
+		newConn, err := broker.ConnectToService(ctx, xrdReq.BrokerURL, xrdReq.Prefix, xrdReq.OriginName)
 		if err != nil {
 			errStr := "Failure when getting connection reversal from origin: " + err.Error()
 			log.Warning(errStr)
@@ -183,7 +189,7 @@ func LaunchRequestListener(ctx context.Context, egrp *errgroup.Group) error {
 			}
 			select {
 			case <-ctx.Done():
-				return
+				return nil
 			case connChannel <- conn:
 			}
 		}
@@ -199,11 +205,83 @@ func LaunchRequestListener(ctx context.Context, egrp *errgroup.Group) error {
 		for {
 			select {
 			case <-ctx.Done():
-				return
+				return nil
 			case conn := <-connChannel:
 				go handleRequest(ctx, conn)
 			}
 		}
 	})
 	return nil
+}
+
+// Launch goroutines that continuously poll the broker for requests.
+//
+// This will allow the cache to receive connection reversals from director
+// via the broker for its web API.  It allows the cache to keep its web API
+// behind a firewall, while still allowing the director to connect to it for
+// functionality such as Prometheus metrics.
+func LaunchBrokerListener(ctx context.Context, egrp *errgroup.Group, engine *gin.Engine) (err error) {
+	listenerChan := make(chan any)
+	externalWebUrl, err := url.Parse(param.Server_ExternalWebUrl.GetString())
+	if err != nil {
+		return
+	}
+
+	metadata, err := database.GetServerLocalMetadata()
+	if err != nil {
+		return errors.Wrap(err, "failed to get server local metadata")
+	}
+
+	registeredPrefix := server_structs.GetCacheNs(metadata.Name)
+
+	// Startup 5 continuous polling routines.
+	// The broker queues a reversal request under the address the requester
+	// dialed -- for a cache, the host:port of its web URL, as the director's
+	// broker dialer registers it from the cache's ad -- so poll under that
+	// same host:port; a poller using the bare hostname never receives them.
+	for cnt := 0; cnt < 5; cnt += 1 {
+		err = broker.LaunchRequestMonitor(ctx, egrp, server_structs.CacheType, externalWebUrl.Host, registeredPrefix, listenerChan)
+		if err != nil {
+			return
+		}
+	}
+	// Start routine which receives the reverse listener and then launches
+	// a simple proxying HTTPS server for that connection
+	egrp.Go(func() (err error) {
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case res := <-listenerChan:
+				if err, ok := res.(error); ok {
+					log.Errorln("Callback failed:", err)
+					break
+				}
+				brokerListener, ok := res.(broker.BrokerListener)
+				if !ok {
+					log.Errorln("Failed to determine callback result:", res)
+					break
+				}
+				listener := brokerListener.Listener
+				logFields := log.Fields{
+					"request_id":  brokerListener.RequestId,
+					"remote_addr": listener.Addr().String(),
+				}
+				log.WithFields(logFields).Debug("Cache received broker reverse connection")
+				srv := http.Server{
+					Handler: http.HandlerFunc(engine.ServeHTTP),
+				}
+				metrics.PelicanBrokerConnections.WithLabelValues("cache").Inc()
+				go func(fields log.Fields) {
+					// A one-shot listener should do a single "accept" then shutdown.
+					log.WithFields(fields).Debug("Cache starting to serve broker reverse connection")
+					err = srv.Serve(listener)
+					if !errors.Is(err, net.ErrClosed) {
+						log.WithFields(fields).WithError(err).Error("Failed to serve reverse connection")
+					}
+				}(logFields)
+			}
+		}
+	})
+	return
 }

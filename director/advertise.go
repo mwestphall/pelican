@@ -48,6 +48,7 @@ func consolidateDupServerAd(newAd, existingAd server_structs.ServerAd) server_st
 	consolidatedAd.Caps.Reads = existingAd.Caps.Reads || newAd.Caps.Reads
 	consolidatedAd.Caps.Writes = existingAd.Caps.Writes || newAd.Caps.Writes
 	consolidatedAd.Caps.Listings = existingAd.Caps.Listings || newAd.Caps.Listings
+	consolidatedAd.Caps.Notify = existingAd.Caps.Notify || newAd.Caps.Notify
 
 	return consolidatedAd
 }
@@ -144,8 +145,15 @@ func updateDowntimeFromTopology(ctx context.Context) error {
 		}
 	}
 
+	// Create a new map to hold latest topology downtimes.
+	latestTopologyDowntimes := make(map[string][]server_structs.Downtime)
+	currentTime := time.Now()
+
+	// Combine both current and future downtimes into one slice.
+	fetchedTopologyDowntimes := append(downtimeInfo.CurrentDowntimes.Downtimes, downtimeInfo.FutureDowntimes.Downtimes...)
+
 	const timeLayout = "Jan 2, 2006 15:04 PM MST" // see https://pkg.go.dev/time#pkg-constants
-	for _, downtime := range downtimeInfo.CurrentDowntimes.Downtimes {
+	for _, downtime := range fetchedTopologyDowntimes {
 		parsedStartDT, err := time.Parse(timeLayout, downtime.StartTime)
 		if err != nil {
 			log.Warningf("Could not put %s into downtime because its start time '%s' could not be parsed: %s", downtime.ResourceName, downtime.StartTime, err)
@@ -158,11 +166,74 @@ func updateDowntimeFromTopology(ctx context.Context) error {
 			continue
 		}
 
-		currentTime := time.Now()
-		if parsedStartDT.Before(currentTime) && parsedEndDT.After(currentTime) {
-			filteredServers[downtime.ResourceName] = topoFiltered
+		if parsedEndDT.After(currentTime) {
+			// If it is an active downtime, add it to the filteredServers map
+			if parsedStartDT.Before(currentTime) {
+				// Check existing downtime filter
+				originalFilterType, hasOriginalFilter := filteredServers[downtime.ResourceName]
+				// If this server is already put in downtime, we don't need to do anything
+				if !(hasOriginalFilter && originalFilterType != tempAllowed) {
+					// Otherwise, we need to put it into the filteredServers map
+					filteredServers[downtime.ResourceName] = topoFiltered
+				}
+			}
+
+			// Add active and future downtimes to the latestTopologyDowntimes map
+			parsedCreatedTime, err := time.Parse(timeLayout, downtime.CreatedTime)
+			if err != nil {
+				log.Warningf("Could not put %s into downtime because its created time '%s' could not be parsed: %s", downtime.ResourceName, downtime.CreatedTime, err)
+				continue
+			}
+			parsedUpdateTime, err := time.Parse(timeLayout, downtime.UpdateTime)
+			if err != nil {
+				log.Warningf("Could not put %s into downtime because its update time '%s' could not be parsed: %s", downtime.ResourceName, downtime.UpdateTime, err)
+				continue
+			}
+
+			var parsedClass server_structs.Class
+			switch downtime.Class {
+			case "SCHEDULED":
+				parsedClass = server_structs.SCHEDULED
+			case "UNSCHEDULED":
+				parsedClass = server_structs.UNSCHEDULED
+			default:
+				log.Warningf("Unrecognized downtime class '%s' for server %s", downtime.Class, downtime.ResourceName)
+				continue
+			}
+
+			var parsedSeverity server_structs.Severity
+			switch {
+			case strings.HasPrefix(downtime.Severity, "Outage"):
+				parsedSeverity = server_structs.Outage
+			case strings.HasPrefix(downtime.Severity, "Severe"):
+				parsedSeverity = server_structs.Severe
+			case strings.HasPrefix(downtime.Severity, "Intermittent"):
+				parsedSeverity = server_structs.IntermittentOutage
+			case strings.HasPrefix(downtime.Severity, "No"):
+				parsedSeverity = server_structs.NoSignificantOutageExpected
+			default:
+				log.Warningf("Unrecognized downtime class '%s' for server %s", downtime.Severity, downtime.ResourceName)
+				continue
+			}
+
+			dtRecord := server_structs.Downtime{
+				ServerName:  downtime.ResourceName,
+				Class:       parsedClass,
+				Severity:    parsedSeverity,
+				Source:      "topology",
+				StartTime:   parsedStartDT.UnixMilli(),
+				EndTime:     parsedEndDT.UnixMilli(),
+				Description: downtime.Description,
+				CreatedAt:   parsedCreatedTime.UnixMilli(),
+				UpdatedAt:   parsedUpdateTime.UnixMilli(),
+			}
+			// Append the record to the list for the given server
+			latestTopologyDowntimes[downtime.ResourceName] = append(latestTopologyDowntimes[downtime.ResourceName], dtRecord)
 		}
 	}
+
+	// Overwrite the global topologyDowntimes with the newly computed map.
+	topologyDowntimes = latestTopologyDowntimes
 
 	log.Infof("The following servers are currently configured in downtime: %#v", filteredServers)
 	return nil
@@ -175,7 +246,9 @@ func AdvertiseOSDF(ctx context.Context) error {
 		return errors.Wrapf(err, "Failed to get topology JSON")
 	}
 
-	err = updateDowntimeFromTopology(ctx)
+	if !param.Topology_DisableDowntime.GetBool() {
+		err = updateDowntimeFromTopology(ctx)
+	}
 	if err != nil {
 		// Don't treat this as a fatal error, but log it in a loud way.
 		log.Errorf("Unable to generate downtime list for servers from topology: %v", err)
@@ -240,7 +313,7 @@ func AdvertiseOSDF(ctx context.Context) error {
 			Listings:    listings,
 			DirectReads: true, // Topology namespaces should probably always have this turned on
 		}
-		nsAd := server_structs.NamespaceAdV2{
+		nsAd := server_structs.NamespaceAd{
 			Path:         ns.Path,
 			Caps:         caps,
 			Generation:   []server_structs.TokenGen{tGen},
@@ -256,27 +329,31 @@ func AdvertiseOSDF(ctx context.Context) error {
 		// We further assume that with this legacy code handling, each origin exporting a given namespace
 		// will have the same set of capabilities as the namespace itself. Pelican has teased apart origins
 		// and namespaces, so this isn't true outside this limited context.
-		for _, origin := range ns.Origins {
-			originAd := parseServerAdFromTopology(origin, server_structs.OriginType, caps)
-			if existingAd, ok := originAdMap[originAd.URL.String()]; ok {
-				existingAd.NamespaceAds = append(existingAd.NamespaceAds, nsAd)
-				consolidatedAd := consolidateDupServerAd(originAd, existingAd.ServerAd)
-				existingAd.ServerAd = consolidatedAd
-			} else {
-				// New entry
-				originAdMap[originAd.URL.String()] = &server_structs.Advertisement{ServerAd: originAd, NamespaceAds: []server_structs.NamespaceAdV2{nsAd}}
+		if !param.Topology_DisableOrigins.GetBool() {
+			for _, origin := range ns.Origins {
+				originAd := parseServerAdFromTopology(origin, server_structs.OriginType, caps)
+				if existingAd, ok := originAdMap[originAd.URL.String()]; ok {
+					existingAd.NamespaceAds = append(existingAd.NamespaceAds, nsAd)
+					consolidatedAd := consolidateDupServerAd(originAd, existingAd.ServerAd)
+					existingAd.ServerAd = consolidatedAd
+				} else {
+					// New entry
+					originAdMap[originAd.URL.String()] = &server_structs.Advertisement{ServerAd: originAd, NamespaceAds: []server_structs.NamespaceAd{nsAd}}
+				}
 			}
 		}
 
-		for _, cache := range ns.Caches {
-			cacheAd := parseServerAdFromTopology(cache, server_structs.CacheType, server_structs.Capabilities{})
-			if existingAd, ok := cacheAdMap[cacheAd.URL.String()]; ok {
-				existingAd.NamespaceAds = append(existingAd.NamespaceAds, nsAd)
-				consolidatedAd := consolidateDupServerAd(cacheAd, existingAd.ServerAd)
-				existingAd.ServerAd = consolidatedAd
-			} else {
-				// New entry
-				cacheAdMap[cacheAd.URL.String()] = &server_structs.Advertisement{ServerAd: cacheAd, NamespaceAds: []server_structs.NamespaceAdV2{nsAd}}
+		if !param.Topology_DisableCaches.GetBool() {
+			for _, cache := range ns.Caches {
+				cacheAd := parseServerAdFromTopology(cache, server_structs.CacheType, server_structs.Capabilities{})
+				if existingAd, ok := cacheAdMap[cacheAd.URL.String()]; ok {
+					existingAd.NamespaceAds = append(existingAd.NamespaceAds, nsAd)
+					consolidatedAd := consolidateDupServerAd(cacheAd, existingAd.ServerAd)
+					existingAd.ServerAd = consolidatedAd
+				} else {
+					// New entry
+					cacheAdMap[cacheAd.URL.String()] = &server_structs.Advertisement{ServerAd: cacheAd, NamespaceAds: []server_structs.NamespaceAd{nsAd}}
+				}
 			}
 		}
 	}

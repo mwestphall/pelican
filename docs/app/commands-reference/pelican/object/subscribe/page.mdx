@@ -1,0 +1,63 @@
+---
+title: pelican object subscribe
+---
+
+## pelican object subscribe
+
+Listen for notifications of new and modified objects under a path
+
+### Synopsis
+
+Subscribe to notifications of objects created or modified under the given path, and print each as it arrives.
+
+The director is asked which origin can send notifications about the path; only origins that advertise the Notify capability are considered.
+The command connects to the notification endpoint of the best of them and prints the path of each object it announces, one per line, until interrupted.
+Objects that already existed when you subscribed are not announced, and neither are deletions.
+The origin checks for changes about once a minute, so a notification can be that late.
+
+The depth is how many levels below the path you want to hear about:
+objects directly in the path are one level down, those in its subdirectories two, and so on.
+
+Each subscription has a client id, which is also the first part of the topic subscribed to.
+With a token it is the token's subject, so running the command again with a token for the same subject picks up where you left off:
+the origin keeps the notifications you have not yet received under that id.
+Without a token it is random, and a new subscription starts each time.
+Use --verbose to see it, along with the endpoint and topic, before listening starts.
+
+If the path is not publicly readable, the origin requires a token with read access to it, found the same way as for other object commands:
+the file given with --token, otherwise the usual environment variables and locations, otherwise one acquired from the namespace's issuer.
+For a public path a token is sent only if one is given or found.
+
+Output goes to standard output, one notification per line; details and status go to standard error.
+
+With --no-listen the command asks the director and prints the endpoint, the origins and the topic to subscribe to, then exits without connecting.
+That is on standard output, as JSON with --json.
+
+```
+pelican object subscribe {object} [flags]
+```
+
+### Options
+
+```
+      --depth int      How many levels below the path to hear about; objects directly in the path are one level down (default 1)
+  -h, --help           help for subscribe
+  -j, --json           Print each notification as a JSON object
+      --no-listen      Print the endpoint, origins and topic, and exit without connecting
+  -t, --token string   Token file to use to subscribe
+  -v, --verbose        Before listening, print the connection endpoint and subscription parameters
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican object](/commands-reference/pelican/object/)	 - Interact with objects in the federation

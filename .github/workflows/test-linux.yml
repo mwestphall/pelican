@@ -1,0 +1,281 @@
+---
+name: Run Tests (Linux)
+
+# Unlike the macOS and Windows workflows, there is no direct trigger for
+# this workflow, because it depends on the container image in which all the
+# tests will be run.
+#
+# The workflows that trigger this one include:
+#
+#   - build-and-test.yml
+#   - test-linux-pr.yml
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+      race_detection:
+        required: false
+        type: boolean
+        default: false
+      full_suite:
+        # When false, "go test" runs with -short, which skips the tests
+        # marked with test_utils.SkipIfShort.
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  run-tests:
+    name: Linux
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ inputs.image }}
+      volumes:
+        # Expose directories on the host that we'd like to empty.
+        - /usr/local/lib/android:/host/usr/local/lib/android
+    defaults:
+      run:
+        shell: bash
+    env:
+      # GoReleaser always builds without cgo.
+      CGO_ENABLED: ${{ inputs.race_detection && '1' || '0' }}
+      MINIO_VERSION: v0.0.0-20260212201848-7aac2a2c5b7c
+    steps:
+
+      # As of 2026-01-26, GitHub documents the Ubuntu runners as having
+      # only 14 GB of storage. In practice, that is not always sufficient
+      # to run the full test suite.
+
+      - name: Free disk space
+        background: true
+        run: |
+          echo "::group::Before"
+          df -h
+          echo "::endgroup::"
+
+          # A mount point cannot be removed, only emptied.
+          find /host/usr/local/lib/android -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
+          echo "::group::After"
+          df -h
+          echo "::endgroup::"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # GoReleaser needs history to look up the previous tag, and so on
+
+      - name: Mark the checkout as safe
+        # When this workflow runs in a custom container image, we trigger
+        # Git's "dubious ownership" warning when trying to interact with the
+        # checkout, unless we mark it as "safe".
+        run: |
+          # NOTE: Refer to '${{ github.repository }}' in workflow step
+          # definitions, but '$GITHUB_WORKSPACE' in scripts.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Set Go version
+        # Determine the string to use in setup-go's "go-version" input.
+        id: go-version
+        run: |
+          version=$(grep -E '^go[[:space:]]*[0-9]+\.[0-9]+' go.mod | grep -oE '[0-9]+\.[0-9]+')
+          echo "version=${version}.x" >> $GITHUB_OUTPUT
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: "${{ steps.go-version.outputs.version }}"
+          check-latest: true
+          cache: false
+
+      - name: Pin the Go build cache
+        # Point every later Go build, including those run by tests, at the
+        # same cache. Tests that start an origin or cache set
+        # XDG_CACHE_HOME, which on Linux would otherwise move Go's default.
+        run: echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+
+      - name: Install gotestsum
+        run: |
+          if ! command -v gotestsum &> /dev/null; then
+            go install gotest.tools/gotestsum@latest
+            # Ensure that GOPATH/bin is in PATH for subsequent steps.
+            echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check which packages depend on the build tags
+        id: tags
+        # List the packages to test again with -tags=server.
+        # The script fails if this workflow's assumptions do not hold;
+        # read the script for details.
+        run: |
+          packages=$(./.github/scripts/go-test/build_tag_packages.sh)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+
+      # The S3-backed tests (the origin's S3 backend, cache tiering) need a
+      # minio server and skip themselves without one.  The open-source MinIO
+      # project is archived and no longer publishes binaries, so build its
+      # final commit from source; the module proxy still serves it.
+      - name: Cache MinIO
+        id: minio-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/minio-bin
+          key: ${{ runner.os }}-minio-${{ env.MINIO_VERSION }}
+
+      - name: Build MinIO
+        if: steps.minio-cache.outputs.cache-hit != 'true'
+        run: GOBIN="$HOME/minio-bin" go install "github.com/minio/minio@${MINIO_VERSION}"
+
+      - name: Put MinIO on PATH
+        # TEST_REQUIRE_MINIO makes a missing minio fail those tests
+        # rather than skip them, so they cannot quietly stop running.
+        run: |
+          echo "$HOME/minio-bin" >> "$GITHUB_PATH"
+          echo "TEST_REQUIRE_MINIO=1" >> "$GITHUB_ENV"
+
+      - name: Generate GoReleaser config
+        run: |
+          ./scripts/generate_goreleaser.sh .goreleaser.in.yml .goreleaser.generated.yml
+
+      - name: Run GoReleaser
+        id: goreleaser
+        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94  # v7.2.3
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: build --single-target --clean --snapshot --skip=before --config .goreleaser.generated.yml --id pelican --id pelican-server
+
+      - name: Point the tests at the GoReleaser binaries
+        id: binaries
+        # See test_utils/binaries.go.
+        run: |
+          ./.github/scripts/go-test/goreleaser_binaries.sh \
+            TEST_PELICAN_BINARY TEST_PELICAN_SERVER_BINARY |
+            tee -a "$GITHUB_ENV"
+
+      - name: Run the end-to-end tests
+        # These tests mostly wait on servers and the network,
+        # so run them alongside "go test" instead of after it.
+        #
+        # Each script fails on its own once its time budget runs out
+        # (see github_scripts/e2e_common.sh). The step's time limit is
+        # a loose guard.
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        background: true
+        timeout-minutes: 10
+        run: |
+          cp "$TEST_PELICAN_BINARY" ./pelican
+          cp "$TEST_PELICAN_SERVER_BINARY" ./pelican-server
+
+          failed=()
+          for script in \
+            citests \
+            get_put_test \
+            stat_test \
+            version_test \
+            site_local_cache_test \
+            cache_availability_test
+          do
+            echo "::group::${script}.sh"
+            status=0
+            "./github_scripts/${script}.sh" || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${script}.sh failed"
+              failed+=("${script}.sh")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "Failed: ${failed[*]}"
+            exit 1
+          fi
+
+      - name: Run "go test" on shared and client-specific code
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: |
+          # e2e_fed_tests and local_cache take longest, so start them first.
+          gotestsum \
+            --format pkgname-and-test-fails \
+            --hide-summary=output \
+            --junitfile junit-client.xml \
+            -- \
+            -p=4 \
+            -timeout=${{ (inputs.race_detection || inputs.full_suite) && '30m' || '15m' }} \
+            ${{ inputs.race_detection && '-race' || '' }} \
+            ${{ !inputs.full_suite && '-short' || '' }} \
+            -tags=client \
+            ./e2e_fed_tests \
+            ./local_cache \
+            ./...
+
+      - name: Run "go test" on server-specific code
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        env:
+          PACKAGES: ${{ steps.tags.outputs.packages }}
+        run: |
+          # The check step found that only these packages differ from the
+          # client run above.
+          # shellcheck disable=SC2086  # PACKAGES is a list
+          gotestsum \
+            --format pkgname-and-test-fails \
+            --hide-summary=output \
+            --junitfile junit-server.xml \
+            -- \
+            -p=4 \
+            -timeout=${{ (inputs.race_detection || inputs.full_suite) && '30m' || '15m' }} \
+            ${{ inputs.race_detection && '-race' || '' }} \
+            ${{ !inputs.full_suite && '-short' || '' }} \
+            -tags=server \
+            $PACKAGES
+
+      - name: Upload the JUnit report for shared and client-specific code
+        if: ${{ always() && hashFiles('junit-client.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-pelican-${{ runner.os }}
+          path: junit-client.xml
+          overwrite: true  # allow the workflow to be re-run, e.g., for flakey tests
+
+      - name: Upload the JUnit report for server-specific code
+        if: ${{ always() && hashFiles('junit-server.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-pelican-server-${{ runner.os }}
+          path: junit-server.xml
+          overwrite: true  # allow the workflow to be re-run, e.g., for flakey tests
+
+      - name: Summarize "go test" on shared and client-specific code
+        if: ${{ always() && hashFiles('junit-client.xml') != '' }}
+        uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5  # v2.6
+        with:
+          paths: junit-client.xml
+          output: summary-client.md
+
+      - name: Summarize "go test" on server-specific code
+        if: ${{ always() && hashFiles('junit-server.xml') != '' }}
+        uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5  # v2.6
+        with:
+          paths: junit-server.xml
+          output: summary-server.md
+
+      - name: Publish the test summaries
+        if: always()
+        run: |
+          # test-summary/action has no title input,
+          # so head each run's summary with the name of the step
+          # that ran the tests.
+          publish() {
+            printf '### Run "go test" on %s\n\n' "$1"
+            if [ -f "$2" ]; then cat "$2"; else echo "No test results."; fi
+            printf '\n\n'
+          }
+          {
+            publish "shared and client-specific code" summary-client.md
+            publish "server-specific code" summary-server.md
+          } >> "$GITHUB_STEP_SUMMARY"

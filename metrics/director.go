@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2025, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -33,12 +33,12 @@ const (
 	MetricSucceeded MetricSimpleStatus = "Succeeded"
 	MetricFailed    MetricSimpleStatus = "Failed"
 
-	StatSucceeded DirectorStatResult = "Succeeded"
-	StatNotFound  DirectorStatResult = "NotFound"
-	StatTimeout   DirectorStatResult = "Timeout"
-	StatCancelled DirectorStatResult = "Cancelled"
-	StatForbidden DirectorStatResult = "Forbidden"
-	StatUnkownErr DirectorStatResult = "UnknownErr"
+	StatSucceeded  DirectorStatResult = "Succeeded"
+	StatNotFound   DirectorStatResult = "NotFound"
+	StatTimeout    DirectorStatResult = "Timeout"
+	StatCancelled  DirectorStatResult = "Cancelled"
+	StatForbidden  DirectorStatResult = "Forbidden"
+	StatUnknownErr DirectorStatResult = "UnknownErr"
 )
 
 var (
@@ -54,10 +54,10 @@ var (
 
 	PelicanDirectorFileTransferTestsRuns = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_director_total_ftx_test_runs",
-		Help: "The number of file transfer test runs the director issued. A test run is a cycle of upload/download/delete test file, which is executed per 15s per origin (by defult)",
+		Help: "The number of file transfer test runs the director issued. A test run is a cycle of upload/download/delete test file, which is executed per 15s per origin (by default)",
 	}, []string{"server_name", "server_web_url", "server_type", "status", "report_status"})
 
-	PelicanDirectorAdvertisementsRecievedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	PelicanDirectorAdvertisementsReceivedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_director_advertisements_received_total",
 		Help: "The total number of advertisement the director received from the origin and cache servers. Labelled by status_code, server_name, serve_type: Origin|Cache, server_web_url",
 	}, []string{"server_name", "server_web_url", "server_type", "status_code", "namespace_prefix"})
@@ -65,7 +65,7 @@ var (
 	PelicanDirectorMapItemsTotal = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "pelican_director_map_items_total",
 		Help: "The total number of map items in the director, by the name of the map",
-	}, []string{"name"}) // name: healthTestUtils, filteredServers, originStatUtils
+	}, []string{"name"}) // name: healthTestUtils, filteredServers, serverStatUtils, serverStatEntries
 
 	PelicanDirectorTTLCache = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "pelican_director_ttl_cache",
@@ -87,18 +87,41 @@ var (
 		Help: "The number of servers currently recognized by the Director, delineated by pelican/non-pelican and origin/cache",
 	}, []string{"server_name", "server_type", "from_topology"})
 
-	PelicanDirectorClientVersionTotal = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "pelican_director_client_version_total",
-		Help: "The total number of requests from client versions.",
+	PelicanDirectorClientRequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_director_client_requests_total",
+		Help: "The total number of requests from clients.",
 	}, []string{"version", "service"})
 
-	PelicanDirectorRedirectionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "pelican_director_redirections_total",
-		Help: "The total number of redirections the director issued.",
+	PelicanDirectorRedirectsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_director_redirects_total",
+		Help: "The total number of redirects the director issued.",
 	}, []string{"destination", "status_code", "version", "network"})
 
-	PelicanDirectorGeoIPErrors = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "pelican_director_geoip_errors",
-		Help: "The total number of errors encountered trying to resolve coordinates using the GeoIP MaxMind database",
-	}, []string{"network", "source", "proj"})
+	// The error conditions for server and client coordinate resolution are different and
+	// generated under different internal processes, so they are tracked separately.
+	PelicanDirectorMaxMindServerErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_director_maxmind_server_errors_total",
+		Help: "The total number of errors encountered trying to resolve server coordinates using the GeoIP MaxMind database",
+	}, []string{"network", "server_name"})
+
+	PelicanDirectorMaxMindClientErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_director_maxmind_client_errors_total",
+		Help: "The total number of errors encountered trying to resolve client coordinates using the GeoIP MaxMind database",
+	}, []string{"network", "project"})
+
+	PelicanDirectorRejectedAdvertisements = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_director_rejected_advertisements",
+		Help: "The total number of advertisements rejected by the director",
+	}, []string{"hostname"})
+
+	PelicanDirectorStatusWeight = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_director_server_statusweight",
+		Help: "The EWMA-smoothed status weight generated by the Director for each server",
+	}, []string{"server_name", "server_url", "server_type"})
+
+	PelicanDirectorFederationMetadataRequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_director_federationmetadata_requests_total",
+		Help: "The total number of requests made by a service (cache, origin, etc.) to fetch federation metadata hosted by the Director. " +
+			"Can be used to detect misconfigured servers, as federations with non-Director discovery URLs should generally not be discovering federation info via the Director",
+	}, []string{"network", "service_type"})
 )

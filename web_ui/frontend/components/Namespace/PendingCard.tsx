@@ -1,16 +1,25 @@
-import React, { useContext, useMemo, useRef, useState } from 'react';
-import { Authenticated, secureFetch } from '@/helpers/login';
-import { Avatar, Box, IconButton, Tooltip, Typography } from '@mui/material';
+'use client';
+
+import React, { useContext, useRef, useState } from 'react';
+import {
+  Avatar,
+  Box,
+  IconButton,
+  Tooltip,
+  Typography,
+  useMediaQuery,
+} from '@mui/material';
 import { Block, Check, Edit, Person } from '@mui/icons-material';
 import Link from 'next/link';
 
-import { Alert, RegistryNamespace } from '@/index';
+import { Alert, RegistryNamespace, User } from '@/index';
 import InformationDropdown from './InformationDropdown';
-import { getServerType, NamespaceIcon } from '@/components/Namespace/index';
-import { User } from '@/index';
+import { NamespaceIcon, userOwnsNamespace } from '@/components/Namespace/index';
 import { alertOnError } from '@/helpers/util';
 import { AlertDispatchContext } from '@/components/AlertProvider';
 import { approveNamespace, denyNamespace } from '@/helpers/api';
+import { Theme } from '@mui/system';
+import NamespaceTitle from '@/components/Namespace/NamespaceTitle';
 
 export interface PendingCardProps {
   namespace: RegistryNamespace;
@@ -25,7 +34,10 @@ export const PendingCard = ({
   onAlert,
   authenticated,
 }: PendingCardProps) => {
-  const ref = useRef<HTMLDivElement>(null);
+  const size = useMediaQuery((theme: Theme) => theme.breakpoints.down('md'))
+    ? 'small'
+    : 'medium';
+
   const [transition, setTransition] = useState<boolean>(false);
 
   const dispatch = useContext(AlertDispatchContext);
@@ -48,29 +60,32 @@ export const PendingCard = ({
         bgcolor={'secondary'}
         onClick={() => setTransition(!transition)}
       >
-        <Box my={'auto'} ml={1} display={'flex'} flexDirection={'row'}>
-          <NamespaceIcon serverType={namespace.type} />
-          <Typography sx={{ pt: '2px' }}>{namespace.prefix}</Typography>
-        </Box>
+        <NamespaceTitle namespace={namespace} />
         <Box display={'flex'}>
           <Box my={'auto'} display={'flex'} flexDirection={'row'}>
-            {authenticated !== undefined &&
-              authenticated.user == namespace.admin_metadata.user_id && (
-                <Box sx={{ borderRight: 'solid 1px #ececec', mr: 1 }}>
-                  <Tooltip title={'Created By You'}>
-                    <Avatar
-                      sx={{ height: '40px', width: '40px', my: 'auto', mr: 2 }}
-                    >
-                      <Person />
-                    </Avatar>
-                  </Tooltip>
-                </Box>
-              )}
+            {userOwnsNamespace(authenticated, namespace) && (
+              <Box sx={{ borderRight: 'solid 1px #ececec', mr: 1 }}>
+                <Tooltip title={'Created By You'}>
+                  <Avatar
+                    sx={{
+                      my: 'auto',
+                      mr: 2,
+                      ...(size === 'small'
+                        ? { width: 30, height: 30 }
+                        : { width: 40, height: 40 }),
+                    }}
+                  >
+                    <Person fontSize={size} />
+                  </Avatar>
+                </Tooltip>
+              </Box>
+            )}
             {authenticated?.role == 'admin' && (
               <>
                 <Tooltip title={'Deny Registration'}>
                   <IconButton
                     sx={{ bgcolor: '#ff00001a', mx: 1 }}
+                    size={size}
                     color={'error'}
                     onClick={async (e) => {
                       e.stopPropagation();
@@ -82,12 +97,13 @@ export const PendingCard = ({
                       onUpdate();
                     }}
                   >
-                    <Block />
+                    <Block fontSize={size} />
                   </IconButton>
                 </Tooltip>
                 <Tooltip title={'Approve Registration'}>
                   <IconButton
                     sx={{ bgcolor: '#2e7d3224', mx: 1 }}
+                    size={size}
                     color={'success'}
                     onClick={async (e) => {
                       e.stopPropagation();
@@ -99,21 +115,22 @@ export const PendingCard = ({
                       onUpdate();
                     }}
                   >
-                    <Check />
+                    <Check fontSize={size} />
                   </IconButton>
                 </Tooltip>
               </>
             )}
             {(authenticated?.role == 'admin' ||
-              authenticated?.user == namespace.admin_metadata.user_id) && (
+              userOwnsNamespace(authenticated, namespace)) && (
               <Tooltip title={'Edit Registration'}>
                 <Link
                   href={`/registry/${namespace.type}/edit/?id=${namespace.id}`}
                 >
                   <IconButton
                     onClick={(e: React.MouseEvent) => e.stopPropagation()}
+                    size={size}
                   >
-                    <Edit />
+                    <Edit fontSize={size} />
                   </IconButton>
                 </Link>
               </Tooltip>
@@ -121,11 +138,10 @@ export const PendingCard = ({
           </Box>
         </Box>
       </Box>
-      <Box ref={ref}>
+      <Box>
         <InformationDropdown
           adminMetadata={namespace.admin_metadata}
           transition={transition}
-          parentRef={ref}
         />
       </Box>
     </Box>

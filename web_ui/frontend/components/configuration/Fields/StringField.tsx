@@ -1,19 +1,7 @@
-import {
-  FormControl,
-  InputLabel,
-  MenuItem,
-  Select,
-  TextField,
-} from '@mui/material';
-import React, {
-  useMemo,
-  useCallback,
-  SetStateAction,
-  ChangeEvent,
-  useEffect,
-} from 'react';
+import { TextField } from '@mui/material';
+import React, { useEffect, useMemo } from 'react';
 
-import { createId, buildPatch } from '../util';
+import { createId } from '../util';
 
 export type StringFieldProps = {
   name: string;
@@ -40,7 +28,7 @@ const StringField = ({
 
   const error = useMemo(
     () => (verify ? verify(bufferValue) : undefined),
-    [bufferValue]
+    [bufferValue, verify]
   );
 
   return (

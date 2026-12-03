@@ -27,9 +27,14 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/features"
+	"github.com/pelicanplatform/pelican/metrics"
+	pelican_oauth2 "github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/token"
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 type (
@@ -58,27 +63,40 @@ func (server *OriginServer) GetPids() (pids []int) {
 	return
 }
 
-func (server *OriginServer) CreateAdvertisement(name, originUrlStr, originWebUrl string) (*server_structs.OriginAdvertiseV2, error) {
+// Use what we know about the current origin to determine which "features"
+// it requires. This gets put into the origin's advertisement to be used
+// during director matchmaking.
+func (server *OriginServer) GetRequiredFeatures() []features.Feature {
+	var requiredFeatures []features.Feature
+
+	// This feature was introduced in v7.16, and all origins/caches after that
+	// should be able to support it.
+	if param.Origin_DisableDirectClients.GetBool() {
+		requiredFeatures = append(requiredFeatures, features.CacheAuthz)
+	}
+
+	return requiredFeatures
+}
+
+func (server *OriginServer) CreateAdvertisement(name, id, originUrlStr, originWebUrl string, downtimes []server_structs.Downtime) (*server_structs.OriginAdvertise, error) {
 	isGlobusBackend := param.Origin_StorageType.GetString() == string(server_structs.OriginStorageGlobus)
 	// Here we instantiate the namespaceAd slice, but we still need to define the namespace
-	issuerUrlStr, err := config.GetServerIssuerURL()
+	serverIssuerUrlStr, err := config.GetServerIssuerURL()
 	if err != nil {
-		err = errors.Wrap(err, "Unable to get server issuer URL for the origin")
-		return nil, err
+		return nil, errors.Wrap(err, "unable to get server issuer URL for the origin")
 	}
 
-	if issuerUrlStr == "" {
-		err = errors.New("No IssuerUrl is set")
-		return nil, err
+	if serverIssuerUrlStr == "" {
+		return nil, errors.Errorf("unable to determine the server's issuer url. Is '%s' set in the configuration?",
+			param.Server_IssuerUrl.GetName())
 	}
 
-	issuerUrl, err := url.Parse(issuerUrlStr)
+	serverIssuerUrl, err := url.Parse(serverIssuerUrlStr)
 	if err != nil {
-		err = errors.Wrap(err, "Unable to parse issuer url")
-		return nil, err
+		return nil, errors.Wrap(err, "unable to parse the server's issuer url")
 	}
 
-	var nsAds []server_structs.NamespaceAdV2
+	var nsAds []server_structs.NamespaceAd
 	var prefixes []string
 	ost, err := server_structs.ParseOriginStorageType(param.Origin_StorageType.GetString())
 	if err != nil {
@@ -89,6 +107,7 @@ func (server *OriginServer) CreateAdvertisement(name, originUrlStr, originWebUrl
 		return nil, err
 	}
 
+	advertisedExports := make([]server_utils.OriginExport, 0, len(originExports))
 	for _, export := range originExports {
 		if isGlobusBackend {
 			// Do not include the export if it's an inactive Globus collection
@@ -97,28 +116,31 @@ func (server *OriginServer) CreateAdvertisement(name, originUrlStr, originWebUrl
 				continue
 			}
 		}
-		// PublicReads implies reads
-		reads := export.Capabilities.PublicReads || export.Capabilities.Reads
-		nsAds = append(nsAds, server_structs.NamespaceAdV2{
-			Caps: server_structs.Capabilities{
-				PublicReads: export.Capabilities.PublicReads,
-				Reads:       reads,
-				Writes:      export.Capabilities.Writes,
-				Listings:    export.Capabilities.Listings,
-				DirectReads: export.Capabilities.DirectReads,
-			},
-			Path: export.FederationPrefix,
-			Generation: []server_structs.TokenGen{{
-				Strategy:         server_structs.StrategyType("OAuth2"),
-				MaxScopeDepth:    3,
-				CredentialIssuer: *issuerUrl,
-			}},
-			Issuer: []server_structs.TokenIssuer{{
-				BasePaths: []string{export.FederationPrefix},
-				IssuerUrl: *issuerUrl,
-			}},
-		})
+		advertisedExports = append(advertisedExports, export)
+	}
+
+	nsAds, err = server_utils.NamespaceAdsFromExports(advertisedExports)
+	if err != nil {
+		return nil, err
+	}
+
+	// Only advertise Notify for the namespaces the notifier will actually watch,
+	// and for the origin as a whole only if at least one such namespace exists.
+	var originNotifies bool
+	for i, export := range advertisedExports {
+		nsAds[i].Caps.Notify = exportSupportsNotify(export)
+		originNotifies = originNotifies || nsAds[i].Caps.Notify
+	}
+	for _, export := range advertisedExports {
 		prefixes = append(prefixes, export.FederationPrefix)
+	}
+
+	// Determine whether this origin requires any special features that may place
+	// limitations on the other servers (e.g. caches) it can work with.
+	requiredFeatures := server.GetRequiredFeatures()
+	featureNames := make([]string, len(requiredFeatures))
+	for i, feature := range requiredFeatures {
+		featureNames[i] = feature.GetName()
 	}
 
 	// PublicReads implies reads
@@ -127,10 +149,33 @@ func (server *OriginServer) CreateAdvertisement(name, originUrlStr, originWebUrl
 	extUrl, _ := url.Parse(extUrlStr)
 	// Only use hostname:port
 	registryPrefix := server_structs.GetOriginNs(extUrl.Host)
-	ad := server_structs.OriginAdvertiseV2{
-		Name:           name,
+
+	// Get the overall health status as reported by the origin.
+	status := metrics.GetHealthStatus().OverallStatus
+
+	// For native (non-XRootD) origins co-located with a director, DataURL (which becomes
+	// ServerAd.URL) should have the /api/v1.0/origin/data prefix so the director redirects
+	// to the right endpoint. When the origin is standalone, older clients cannot handle
+	// non-empty resource paths, so we advertise the base URL.
+	// WebURL stays as the base server URL for web browser access.
+	//
+	// This tracks UsesXRootD rather than an explicit list of storage types: the
+	// condition is exactly "served by the pelican process rather than XRootD",
+	// and a hand-maintained list silently omits each new native backend --
+	// which is how pstore first advertised a data URL with no route behind it,
+	// leaving the director redirecting into a loop.
+	dataUrlToAdvertise := originUrlStr
+	if !ost.UsesXRootD() && config.IsServerEnabled(server_structs.DirectorType) {
+		if parsedUrl, err := url.Parse(originUrlStr); err == nil {
+			parsedUrl.Path = server_structs.OriginDataRoutePrefix
+			dataUrlToAdvertise = parsedUrl.String()
+		}
+	}
+
+	ad := server_structs.OriginAdvertise{
+		ServerID:       id,
 		RegistryPrefix: registryPrefix,
-		DataURL:        originUrlStr,
+		DataURL:        dataUrlToAdvertise,
 		WebURL:         originWebUrl,
 		Namespaces:     nsAds,
 		Caps: server_structs.Capabilities{
@@ -139,62 +184,100 @@ func (server *OriginServer) CreateAdvertisement(name, originUrlStr, originWebUrl
 			Writes:      param.Origin_EnableWrites.GetBool(),
 			DirectReads: param.Origin_EnableDirectReads.GetBool(),
 			Listings:    param.Origin_EnableListings.GetBool(),
+			Copies:      !param.Origin_DisableCopies.GetBool(),
+			Notify:      originNotifies,
 		},
 		Issuer: []server_structs.TokenIssuer{{
 			BasePaths: prefixes,
-			IssuerUrl: *issuerUrl,
+			// NOTE: I (Justin) am also not sure this is the correct issuer URL to assign here, but it's
+			// what we've been using so I'm moving forward with it for now. In particular, as we split
+			// data issuers from the server issuer (which is used to verify intra-federation tokens), I don't
+			// think concepts like "base paths" really carry forward. Do they make sense outside the context of
+			// reads/writes, where they're used to correctly detect token scopes? Ultimately the tokens verified
+			// using this issuer will contain scopes like `pelican.advertise` and not `storage.read:/foo`.
+			IssuerUrl: *serverIssuerUrl,
 		}},
 		StorageType:         ost,
 		DisableDirectorTest: !param.Origin_DirectorTest.GetBool(),
+		RequiredFeatures:    featureNames,
+		Status:              status,
+		Downtimes:           downtimes,
+	}
+	ad.Initialize(name)
+
+	if geoStr := param.GeoLocation.GetString(); geoStr != "" {
+		if lat, long, err := utils.ParseCoordinateStr(geoStr); err == nil {
+			coord := server_structs.Coordinate{
+				Lat:    lat,
+				Long:   long,
+				Source: server_structs.CoordinateSourceDeclared,
+				// The service has given us a coordinate, so we assume no accuracy radius
+				AccuracyRadius: 0,
+			}
+			ad.Coordinate = &coord
+		} else {
+			log.Warningf("Ignoring invalid %s value %q: %v", param.GeoLocation.GetName(), geoStr, err)
+		}
 	}
 
 	if len(prefixes) == 0 {
 		if isGlobusBackend {
 			activateUrl := param.Server_ExternalWebUrl.GetString() + "/view/origin/globus"
-			return nil, fmt.Errorf("failed to create advertisement: no activated Globus collection. Go to %s to activate your collection.", activateUrl)
-		} else {
-			return nil, errors.New("failed to create advertisement: no valid export")
-		}
-	} else if len(prefixes) == 1 {
-		if param.Origin_EnableBroker.GetBool() {
-			var brokerUrl *url.URL
-			fedInfo, err := config.GetFederation(context.Background())
-			if err != nil {
-				return nil, err
+			callbackUrl, err := pelican_oauth2.GetRedirectURL(globusCallbackPath)
+			errMsg := fmt.Sprintf("failed to create advertisement: no activated Globus collection. Go to %s to activate your collection", activateUrl)
+			if err == nil {
+				errMsg += fmt.Sprintf(". Pelican will try %q as the redirect callback URL "+
+					"(this must match the redirect URL configured via Globus when setting up the OAuth client)", callbackUrl)
+			} else {
+				log.Errorf("failed to determine redirect URL for Globus activation: %v", err)
 			}
-			brokerUrl, err = url.Parse(fedInfo.BrokerEndpoint)
-			if err != nil {
-				err = errors.Wrap(err, "Invalid Broker URL")
-				return nil, err
-			}
-			brokerUrl.Path = "/api/v1.0/broker/reverse"
-			values := brokerUrl.Query()
-			values.Set("origin", param.Server_Hostname.GetString())
-			values.Set("prefix", prefixes[0])
-			brokerUrl.RawQuery = values.Encode()
-			ad.BrokerURL = brokerUrl.String()
+			return nil, errors.New(errMsg)
 		}
-	} else {
-		log.Warningf("Multiple prefixes are not yet supported with the broker. Skipping broker configuration")
+
+		return nil, errors.New("failed to create advertisement: no valid export")
 	}
+
+	if param.Origin_EnableBroker.GetBool() && len(prefixes) == 1 {
+		var brokerUrl *url.URL
+		fedInfo, err := config.GetFederation(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		brokerUrl, err = url.Parse(fedInfo.BrokerEndpoint)
+		if err != nil {
+			return nil, errors.Wrap(err, "federation metadata discovery provided an invalid broker endpoint")
+		}
+		brokerUrl.Path = "/api/v1.0/broker/reverse"
+		values := brokerUrl.Query()
+		values.Set("origin", param.Server_Hostname.GetString())
+		values.Set("prefix", prefixes[0])
+		brokerUrl.RawQuery = values.Encode()
+		ad.BrokerURL = brokerUrl.String()
+	} else if param.Origin_EnableBroker.GetBool() && len(prefixes) > 1 {
+		log.Warningf("Multiple federation prefixes are not yet supported with the broker. Skipping broker configuration")
+	}
+
 	return &ad, nil
 }
 
-// Return a list of paths where the origin's issuer is authoritative.
-//
-// Used to calculate the base_paths in the scitokens.cfg, for eaxmple
-func (server *OriginServer) GetAuthorizedPrefixes() ([]string, error) {
-	var prefixes []string
-	originExports, err := server_utils.GetOriginExports()
+// Advertisement token configuration for the origin server. Used to get Origin-specific
+// config that would differ from caches.
+func (server *OriginServer) GetAdTokCfg(directorUrl string) (adTokCfg server_structs.AdTokCfg, err error) {
+
+	var directorAudience string
+	directorAudience, err = token.GetWLCGAudience(directorUrl)
 	if err != nil {
-		return nil, err
+		err = errors.Wrap(err, "failed to determine correct token audience for director")
+		return
 	}
 
-	for _, export := range originExports {
-		if (export.Capabilities.Reads && !export.Capabilities.PublicReads) || export.Capabilities.Writes {
-			prefixes = append(prefixes, export.FederationPrefix)
-		}
-	}
+	adTokCfg.Audience = directorAudience
+	adTokCfg.Subject = param.Origin_Url.GetString()
+	adTokCfg.Issuer = param.Server_IssuerUrl.GetString()
 
-	return prefixes, nil
+	return
+}
+
+func (server *OriginServer) GetFedTokLocation() string {
+	return param.Origin_FedTokenLocation.GetString()
 }

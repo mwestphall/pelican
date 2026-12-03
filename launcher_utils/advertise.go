@@ -19,7 +19,7 @@
 // Package launcher_utils contains utility functions for the [github.com/pelicanplatform/pelican/launcher] package.
 //
 // It should only be imported by the launchers package
-// It should NOT be imported to any server pacakges (origin/cache/registry) or other lower level packages (config/utils/etc)
+// It should NOT be imported to any server packages (origin/cache/registry) or other lower level packages (config/utils/etc)
 package launcher_utils
 
 import (
@@ -30,7 +30,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
@@ -38,12 +40,12 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/director"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
-	"github.com/pelicanplatform/pelican/token"
-	"github.com/pelicanplatform/pelican/token_scopes"
-	"github.com/pelicanplatform/pelican/utils"
+	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 type directorResponse struct {
@@ -51,13 +53,107 @@ type directorResponse struct {
 	ApprovalError bool   `json:"approval_error"`
 }
 
+// retryableAdError is a director response that says "not now" rather than
+// "no": the ad was not accepted, but nothing about it was judged wrong.
+//
+// It exists because the cost of treating the two alike is asymmetric. A
+// permanent rejection is worth reporting and waiting on; a director that is
+// merely not ready yet -- one that has not finished fetching the allowed
+// prefixes for caches, say -- clears in seconds, while waiting for the next
+// advertisement cycle leaves the federation without this server for
+// Server.AdvertisementInterval, a minute by default.
+type retryableAdError struct {
+	status     int
+	retryAfter time.Duration
+	msg        string
+}
+
+func (e *retryableAdError) Error() string {
+	return fmt.Sprintf("director is not ready to accept this advertisement (HTTP %d): %s", e.status, e.msg)
+}
+
+// isRetryableAdStatus reports whether a status means "ask again shortly".
+//
+// Deliberately narrow: 503 is the director saying it is not ready, and 429 is
+// it saying not so fast. Everything else -- including 500 -- is treated as a
+// real failure, because retrying a genuinely broken director every couple of
+// seconds only adds load to something already in trouble.
+func isRetryableAdStatus(status int) bool {
+	return status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests
+}
+
+// parseAdRetryAfter reads a Retry-After header expressed in whole seconds,
+// which is the only form Pelican's own services send. An HTTP-date is valid
+// per RFC 9110 but is not produced here, and an unparsable or absent value
+// simply means "no hint" -- the caller supplies its own delay.
+//
+// The result is clamped so a hint cannot stall advertisement: a server that
+// asks for an hour still gets asked again on the caller's schedule.
+func parseAdRetryAfter(value string) time.Duration {
+	if value == "" {
+		return 0
+	}
+	seconds, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || seconds < 0 {
+		return 0
+	}
+	hint := time.Duration(seconds) * time.Second
+	if hint > maxAdRetryDelay {
+		return maxAdRetryDelay
+	}
+	return hint
+}
+
+const (
+	// adRetryAttempts is how many extra attempts a retryable rejection buys.
+	// Small on purpose: this is here to ride out a director still starting up,
+	// not to paper over one that is down. Once these are spent the ordinary
+	// advertisement cycle takes over, which is the behavior that existed
+	// before.
+	adRetryAttempts = 3
+	// defaultAdRetryDelay is used when the director sends no Retry-After.
+	defaultAdRetryDelay = 2 * time.Second
+	// maxAdRetryDelay caps both the hint and the default, keeping the whole
+	// retry sequence far short of an advertisement interval.
+	maxAdRetryDelay = 5 * time.Second
+)
+
 func doAdvertise(ctx context.Context, servers []server_structs.XRootDServer) {
 	log.Debugf("About to advertise %d XRootD servers", len(servers))
+	start := time.Now()
+
 	err := Advertise(ctx, servers)
+	// A director that answered "not yet" is worth asking again right away.
+	// Without this the next attempt is a whole advertisement cycle out, so a
+	// director that was starting up for a few seconds costs this server a
+	// minute of not being matchmade -- the ad is simply missing from the
+	// federation for that long.
+	for attempt := 1; attempt <= adRetryAttempts; attempt++ {
+		var retryable *retryableAdError
+		if !errors.As(err, &retryable) {
+			break
+		}
+		delay := retryable.retryAfter
+		if delay <= 0 {
+			delay = defaultAdRetryDelay
+		}
+		log.Infof("Director is not ready to accept the advertisement (%v); retrying in %v (attempt %d of %d)",
+			retryable.msg, delay, attempt, adRetryAttempts)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			log.Debugln("Advertisement retry abandoned: context cancelled")
+			return
+		}
+		err = Advertise(ctx, servers)
+	}
+
+	duration := time.Since(start)
 	if err != nil {
-		log.Warningln("XRootD server advertise failed:", err)
+		log.Warningf("XRootD server advertise failed (duration %s): %v", duration.String(), err)
 		metrics.SetComponentHealthStatus(metrics.OriginCache_Federation, metrics.StatusCritical, fmt.Sprintf("XRootD server failed to advertise to the director: %v", err))
 	} else {
+		log.Debugf("XRootD server advertise successful (duration %v)", duration.String())
 		metrics.SetComponentHealthStatus(metrics.OriginCache_Federation, metrics.StatusOK, "")
 	}
 }
@@ -67,25 +163,33 @@ func LaunchPeriodicAdvertise(ctx context.Context, egrp *errgroup.Group, servers 
 	metrics.SetComponentHealthStatus(metrics.OriginCache_Federation, metrics.StatusWarning, "First attempt to advertise to the director...")
 	doAdvertise(ctx, servers)
 
-	ticker := time.NewTicker(1 * time.Minute)
+	advertiseInterval := param.Server_AdvertisementInterval.GetDuration()
+	if advertiseInterval > param.Server_AdLifetime.GetDuration()/3 {
+		newInterval := param.Server_AdLifetime.GetDuration() / 3
+		log.Warningln("The advertise interval", advertiseInterval.String(), "is set to above 1/3 of the ad lifetime.  Decreasing it to", newInterval.String())
+		advertiseInterval = newInterval
+	}
+
+	shutdownAny := ctx.Value(director.AdvertiseShutdownKey)
+	var shutdownChannel <-chan struct{} = nil
+	if shutdownCtx, ok := shutdownAny.(context.Context); ok {
+		shutdownChannel = shutdownCtx.Done()
+	}
+
+	ticker := time.NewTicker(advertiseInterval)
 	egrp.Go(func() error {
 		defer ticker.Stop()
 		for {
 			select {
+			case <-shutdownChannel:
+				log.Infoln("Periodic advertise shut down on command")
+				return nil
 			case <-ticker.C:
-				err := Advertise(ctx, servers)
-				if err != nil {
-					log.Warningln("XRootD server failed to advertise to the director:", err)
-					metrics.SetComponentHealthStatus(metrics.OriginCache_Federation, metrics.StatusCritical, fmt.Sprintf("XRootD server failed to advertise to the director: %v", err))
-				} else {
-					metrics.SetComponentHealthStatus(metrics.OriginCache_Federation, metrics.StatusOK, "")
-				}
+				doAdvertise(ctx, servers)
 			case <-ctx.Done():
 				log.Infoln("Periodic advertisement loop has been terminated")
 				return nil
 			}
-
-			doAdvertise(ctx, servers)
 		}
 	})
 
@@ -104,158 +208,124 @@ func Advertise(ctx context.Context, servers []server_structs.XRootDServer) error
 	return firstErr
 }
 
-// Get the site name from the registry given a namespace prefix
-func getSitenameFromReg(ctx context.Context, prefix string) (sitename string, err error) {
-	fed, err := config.GetFederation(ctx)
-	if err != nil {
-		return
-	}
-	if fed.RegistryEndpoint == "" {
-		err = fmt.Errorf("unable to fetch site name from the registry. Federation.RegistryUrl or Federation.DiscoveryUrl is unset")
-		return
-	}
-	requestUrl, err := url.JoinPath(fed.RegistryEndpoint, "api/v1.0/registry", prefix)
-	if err != nil {
-		return
-	}
-	tr := config.GetTransport()
-	res, err := utils.MakeRequest(context.Background(), tr, requestUrl, http.MethodGet, nil, nil)
-	if err != nil {
-		return
-	}
-	ns := server_structs.Namespace{}
-	err = json.Unmarshal(res, &ns)
-	if err != nil {
-		return
-	}
-	sitename = ns.AdminMetadata.SiteName
-	return
-}
-
 func advertiseInternal(ctx context.Context, server server_structs.XRootDServer) error {
-	name := ""
-	var err error
-	// Fetch site name from the registry, if not, fall back to Xrootd.Sitename.
-	if server.GetServerType().IsEnabled(server_structs.OriginType) {
-		// Note we use Server_ExternalWebUrl as the origin prefix
-		// But caches still use Xrootd_Sitename, which will be changed to Server_ExternalWebUrl in
-		// https://github.com/PelicanPlatform/pelican/issues/1351
-		extUrlStr := param.Server_ExternalWebUrl.GetString()
-		extUrl, _ := url.Parse(extUrlStr)
-		// Only use hostname:port
-		originPrefix := server_structs.GetOriginNs(extUrl.Host)
-		name, err = getSitenameFromReg(ctx, originPrefix)
-		if err != nil {
-			log.Errorf("Failed to get sitename from the registry for the origin. Will fallback to use Xrootd.Sitename: %v", err)
-		}
-	} else if server.GetServerType().IsEnabled(server_structs.CacheType) {
-		cachePrefix := server_structs.GetCacheNS(param.Xrootd_Sitename.GetString())
-		name, err = getSitenameFromReg(ctx, cachePrefix)
-		if err != nil {
-			log.Errorf("Failed to get sitename from the registry for the cache. Will fallback to use Xrootd.Sitename: %v", err)
-		}
+	metadata, err := server_utils.GetServerMetadata(ctx, server.GetServerType())
+	if err != nil {
+		return errors.Wrap(err, "failed to determine service name for advertising to director")
 	}
 
-	if name == "" {
-		log.Infof("Sitename from the registry is empty, fall back to Xrootd.Sitename: %s", param.Xrootd_Sitename.GetString())
-		name = param.Xrootd_Sitename.GetString()
-	}
-	if name == "" {
-		return errors.New(fmt.Sprintf("%s name isn't set. Please set the name via Xrootd.Sitename", server.GetServerType()))
+	// Keep the server metadata in local database up to date
+	if err = database.UpsertServerLocalMetadata(metadata); err != nil {
+		return errors.Wrapf(err, "failed to upsert service name %s in local database", metadata.Name)
 	}
 
 	if err = server.GetNamespaceAdsFromDirector(); err != nil {
-		return errors.Wrap(err, fmt.Sprintf("%s failed to get namespaceAds from the director", server.GetServerType()))
+		return errors.Wrapf(err, "%s failed to get namespaceAds from the director", server.GetServerType())
 	}
 	serverUrl := param.Origin_Url.GetString()
 	webUrl := param.Server_ExternalWebUrl.GetString()
-	serverIssuer, err := config.GetServerIssuerURL()
-	if err != nil {
-		return errors.Wrap(err, "failed to get server issuer URL")
-	}
 
 	if server.GetServerType().IsEnabled(server_structs.CacheType) {
 		serverUrl = param.Cache_Url.GetString()
 	}
 
-	ad, err := server.CreateAdvertisement(name, serverUrl, webUrl)
+	// Fetch server's active and future downtimes
+	downtimes, err := database.GetIncompleteDowntimes(strings.ToLower(server.GetServerType().String()))
 	if err != nil {
 		return err
 	}
+
+	ad, err := server.CreateAdvertisement(metadata.Name, metadata.ID, serverUrl, webUrl, downtimes)
+	if err != nil {
+		return err
+	}
+	ad.Now = time.Now()
 
 	body, err := json.Marshal(*ad)
 	if err != nil {
 		return errors.Wrap(err, fmt.Sprintf("failed to generate JSON description of %s", server.GetServerType()))
 	}
 
-	fedInfo, err := config.GetFederation(ctx)
-	if err != nil {
-		return err
-	}
-	directorUrlStr := fedInfo.DirectorEndpoint
-	if directorUrlStr == "" {
-		return errors.New("Director endpoint URL is not known")
-	}
-	directorUrl, err := url.Parse(directorUrlStr)
-	if err != nil {
-		return errors.Wrap(err, "failed to parse Federation.DirectorURL")
-	}
+	egrp := &errgroup.Group{}
+	successCount := atomic.Int32{}
+	for _, directorAd := range server_utils.GetDirectorAds() {
+		adCopy := directorAd
+		egrp.Go(func() error {
+			directorUrlStr := adCopy.AdvertiseUrl
+			if directorUrlStr == "" {
+				return errors.New("Director endpoint URL is not known")
+			}
+			directorUrl, err := url.Parse(directorUrlStr)
+			if err != nil {
+				return errors.Wrap(err, "failed to parse Federation.DirectorURL")
+			}
 
-	directorUrl.Path = "/api/v1.0/director/register" + server.GetServerType().String()
+			directorUrl.Path = "/api/v1.0/director/register" + server.GetServerType().String()
 
-	advTokenCfg := token.NewWLCGToken()
-	advTokenCfg.Lifetime = time.Minute
-	advTokenCfg.Issuer = serverIssuer
-	advTokenCfg.AddAudiences(fedInfo.DirectorEndpoint)
-	if server.GetServerType().IsEnabled(server_structs.CacheType) {
-		advTokenCfg.Subject = "cache"
-	} else if server.GetServerType().IsEnabled(server_structs.OriginType) {
-		advTokenCfg.Subject = "origin"
+			tok, err := server_utils.GetAdvertisementTok(server, directorUrlStr)
+			if err != nil {
+				return errors.Wrap(err, "failed to get advertisement token")
+			}
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, directorUrl.String(), bytes.NewBuffer(body))
+			if err != nil {
+				return errors.Wrap(err, "failed to create a POST request for director advertisement")
+			}
+
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+tok)
+			userAgent := "pelican-" + strings.ToLower(server.GetServerType().String()) + "/" + config.GetVersion()
+			req.Header.Set("User-Agent", userAgent)
+
+			tr := config.GetTransport()
+			client := http.Client{Transport: tr}
+
+			resp, err := client.Do(req)
+			if err != nil {
+				return errors.Wrap(err, "failed to start the request for director advertisement")
+			}
+			defer resp.Body.Close()
+
+			respbody, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return errors.Wrap(err, "failed to read the response body for director advertisement")
+			}
+			if resp.StatusCode > 299 {
+				var respErr directorResponse
+				if unmarshalErr := json.Unmarshal(respbody, &respErr); unmarshalErr != nil { // Error creating json
+					return errors.Wrapf(unmarshalErr, "could not decode the director's response, which responded %v from director advertisement: %s", resp.StatusCode, string(respbody))
+				}
+				if respErr.ApprovalError {
+					// Removed the "Please contact admin..." section since the director now provides contact information
+					return fmt.Errorf("the director rejected the server advertisement: %s", respErr.Error)
+				}
+				if respErr.Error != "" {
+					return errors.Errorf("error during director advertisement: %v", respErr.Error)
+				}
+				var respSimpleError server_structs.SimpleApiResp
+				if unmarshalErr := json.Unmarshal(respbody, &respSimpleError); unmarshalErr != nil { // Error creating json
+					return errors.Wrapf(unmarshalErr, "could not decode the director's response, which responded %v from director advertisement: %s", resp.StatusCode, string(respbody))
+				}
+				log.Warningln("Error response from", directorUrl.String(), "status:", resp.StatusCode, "message:", respSimpleError.Msg)
+				if isRetryableAdStatus(resp.StatusCode) {
+					// Keep the status and any hint, so the caller can tell
+					// "not yet" from "no" instead of waiting a full cycle.
+					return &retryableAdError{
+						status:     resp.StatusCode,
+						retryAfter: parseAdRetryAfter(resp.Header.Get("Retry-After")),
+						msg:        respSimpleError.Msg,
+					}
+				}
+				return errors.Errorf("error during director advertisement: %v", respSimpleError.Msg)
+			}
+			successCount.Add(1)
+			return nil
+		})
 	}
-	advTokenCfg.AddScopes(token_scopes.Pelican_Advertise)
-
-	// CreateToken also handles validation for us
-	tok, err := advTokenCfg.CreateToken()
-	if err != nil {
-		return errors.Wrap(err, "failed to create director advertisement token")
+	// If at least one advertise succeeded, we're good
+	err = egrp.Wait()
+	if successCount.Load() > 0 {
+		return nil
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, directorUrl.String(), bytes.NewBuffer(body))
-	if err != nil {
-		return errors.Wrap(err, "failed to create a POST request for director advertisement")
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+tok)
-	userAgent := "pelican-" + strings.ToLower(server.GetServerType().String()) + "/" + config.GetVersion()
-	req.Header.Set("User-Agent", userAgent)
-
-	// We should switch this over to use the common transport, but for that to happen
-	// that function needs to be exported from pelican
-	tr := config.GetTransport()
-	client := http.Client{Transport: tr}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return errors.Wrap(err, "failed to start the request for director advertisement")
-	}
-	defer resp.Body.Close()
-
-	body, err = io.ReadAll(resp.Body)
-	if err != nil {
-		return errors.Wrap(err, "failed to read the response body for director advertisement")
-	}
-	if resp.StatusCode > 299 {
-		var respErr directorResponse
-		if unmarshalErr := json.Unmarshal(body, &respErr); unmarshalErr != nil { // Error creating json
-			return errors.Wrapf(unmarshalErr, "could not decode the director's response, which responded %v from director advertisement: %s", resp.StatusCode, string(body))
-		}
-		if respErr.ApprovalError {
-			// Removed the "Please contact admin..." section since the director now provides contact information
-			return fmt.Errorf("the director rejected the server advertisement: %s", respErr.Error)
-		}
-		return errors.Errorf("error during director advertisement: %v", respErr.Error)
-	}
-
-	return nil
+	return err
 }

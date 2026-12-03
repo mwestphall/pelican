@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -23,32 +23,54 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/param"
 )
+
+// Config commands use ansi encoding for color output. This function strips
+// those characters for easier comparison of expected and actual output.
+func stripAnsiCodes(input string) string {
+	ansiEscape := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	return ansiEscape.ReplaceAllString(input, "")
+}
 
 // Mock configuration setup
 func setupMockConfig(t *testing.T) error {
-	// Set default config
-	config.SetBaseDefaultsInConfig(viper.GetViper())
-	viper.Set("ConfigDir", t.TempDir())
+	tmpDir := t.TempDir()
+
+	// Write a mock config file with the values we want to test.
+	configContent := `
+Logging:
+  Level: trace
+  Cache:
+    Http: info
+    Xrootd: info
+  Origin:
+    Http: info
+`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "pelican.yaml"), []byte(configContent), 0644))
+
+	// Set ConfigBase so InitConfigInternal finds pelican.yaml in our temp dir.
+	require.NoError(t, param.ConfigBase.Set(tmpDir))
+
+	config.InitConfigInternal(log.InfoLevel)
 	if err := config.SetServerDefaults(viper.GetViper()); err != nil {
 		return err
 	}
 	if err := config.SetClientDefaults(viper.GetViper()); err != nil {
 		return err
 	}
-	// Setting Non-default values
-	viper.Set("Logging.Cache.Http", "info")
-	viper.Set("Logging.Cache.Xrootd", "info")
-	viper.Set("Logging.Level", "info")
-	viper.Set("Logging.Origin.Http", "info")
 
 	return nil
 }
@@ -76,13 +98,13 @@ func TestConfigGet(t *testing.T) {
 		{
 			name:        "no-arguments",
 			args:        []string{},
-			expected:    []string{`logging.cache.http: "info"`, `logging.cache.xrootd: "info"`, `logging.level: "info"`, `logging.origin.http: "info"`},
+			expected:    []string{`logging.cache.http: "info"`, `logging.cache.xrootd: "info"`, `logging.level: "trace"`, `logging.origin.http: "info"`},
 			notExpected: []string{},
 		},
 		{
 			name:        "match-http",
 			args:        []string{"Http", "level"},
-			expected:    []string{`logging.cache.http: "info"`, `logging.level: "info"`, `logging.origin.http: "info"`},
+			expected:    []string{`logging.cache.http: "info"`, `logging.level: "trace"`, `logging.origin.http: "info"`},
 			notExpected: []string{`logging.cache.xrootd: "info"`},
 		},
 
@@ -90,7 +112,7 @@ func TestConfigGet(t *testing.T) {
 			name:        "match-http-with-origin-flag",
 			args:        []string{"Http", "-m", "origin"},
 			expected:    []string{`logging.origin.http: "info"`},
-			notExpected: []string{`logging.cache.http: "info"`, `logging.cache.xrootd: "info"`, `logging.level: "info"`},
+			notExpected: []string{`logging.cache.http: "info"`, `logging.cache.xrootd: "info"`, `logging.level: "trace"`},
 		},
 	}
 
@@ -119,7 +141,7 @@ func TestConfigGet(t *testing.T) {
 		<-done
 		os.Stdout = oldStdout
 
-		got := strings.TrimSpace(strings.ToLower(buf.String()))
+		got := strings.TrimSpace(strings.ToLower(stripAnsiCodes(buf.String())))
 
 		for _, expected := range expectedLines {
 			expectedLower := strings.ToLower(expected)
@@ -158,9 +180,6 @@ func TestConfigSummary(t *testing.T) {
 		t.Fatalf("Error: %v", err)
 	}
 
-	// Set a value same as default value
-	viper.Set("Debug", false)
-
 	oldStdout := os.Stdout
 	r, w, _ := os.Pipe()
 	os.Stdout = w
@@ -185,9 +204,11 @@ func TestConfigSummary(t *testing.T) {
 	<-done
 	os.Stdout = oldStdout
 
-	got := strings.TrimSpace(strings.ToLower(buf.String()))
+	got := strings.TrimSpace(strings.ToLower(stripAnsiCodes(buf.String())))
 
-	expectedLines := []string{`logging:`, `    cache:`, `    origin:`, `    level: info`, `        http: info`}
+	expectedLines := []string{`logging:`, `    level: trace`, `    cache:`, `    origin:`}
+	// Sub-loggers explicitly set to "info" in the config file match the default
+	// and should NOT appear. Also, `debug: true` should not appear.
 	notExpectedLines := []string{`debug: true`}
 
 	for _, expected := range expectedLines {
@@ -242,4 +263,52 @@ func TestFormatValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestConfigCmdForwardsRootPersistentPreRun verifies that ConfigCmd's
+// PersistentPreRunE forwards to the root command's PersistentPreRunE. Cobra only
+// runs the most specific PersistentPreRunE in a command chain, so without this
+// forwarding the root hook (which honors the global --debug flag and calls
+// param.Refresh) would be silently shadowed for every `pelican config ...`
+// subcommand. It also confirms the self-recursion guard: when ConfigCmd is its
+// own root (as in the other tests here, which call ConfigCmd.Execute() directly)
+// the hook must not invoke itself.
+func TestConfigCmdForwardsRootPersistentPreRun(t *testing.T) {
+	// The --service validation reads the package-global `service`; keep it empty
+	// so this test exercises only the forwarding logic, and restore it after.
+	origService := service
+	service = ""
+	t.Cleanup(func() { service = origService })
+
+	t.Run("forwards to root hook when nested under a root", func(t *testing.T) {
+		rootCalled := 0
+		var rootSawCmd *cobra.Command
+		fakeRoot := &cobra.Command{
+			Use: "fakeroot",
+			PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+				rootCalled++
+				rootSawCmd = cmd
+				return nil
+			},
+		}
+		// Attach ConfigCmd under the fake root, then detach in cleanup so the
+		// other tests (which run ConfigCmd as its own root) are unaffected.
+		fakeRoot.AddCommand(ConfigCmd)
+		t.Cleanup(func() { fakeRoot.RemoveCommand(ConfigCmd) })
+		require.Same(t, fakeRoot, ConfigCmd.Root(), "precondition: ConfigCmd.Root() should be the fake root")
+
+		err := ConfigCmd.PersistentPreRunE(ConfigCmd, []string{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rootCalled, "root PersistentPreRunE should be invoked exactly once")
+		assert.Same(t, ConfigCmd, rootSawCmd, "the leaf command should be forwarded to the root hook unchanged")
+	})
+
+	t.Run("does not recurse when ConfigCmd is its own root", func(t *testing.T) {
+		// With no parent, ConfigCmd.Root() == ConfigCmd, so the guard must skip
+		// the forward call instead of invoking itself (which would stack overflow).
+		require.Nil(t, ConfigCmd.Parent(), "precondition: ConfigCmd should have no parent here")
+		require.Same(t, ConfigCmd, ConfigCmd.Root())
+		err := ConfigCmd.PersistentPreRunE(ConfigCmd, []string{})
+		require.NoError(t, err)
+	})
 }

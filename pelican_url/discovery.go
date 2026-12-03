@@ -1,6 +1,6 @@
 /***************************************************************
 *
-* Copyright (C) 2024, University of Nebraska-Lincoln
+* Copyright (C) 2025, Pelican Project, Morgridge Institute for Research
 *
 * Licensed under the Apache License, Version 2.0 (the "License"); you
 * may not use this file except in compliance with the License.  You may
@@ -27,12 +27,16 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
+
+	"github.com/pelicanplatform/pelican/error_codes"
 )
 
 type (
@@ -42,11 +46,12 @@ type (
 	}
 
 	FederationDiscovery struct {
-		DiscoveryEndpoint string `json:"discovery_endpoint"`
-		DirectorEndpoint  string `json:"director_endpoint"`
-		RegistryEndpoint  string `json:"namespace_registration_endpoint"`
-		JwksUri           string `json:"jwks_uri"`
-		BrokerEndpoint    string `json:"broker_endpoint"`
+		DiscoveryEndpoint          string   `json:"discovery_endpoint"`
+		DirectorEndpoint           string   `json:"director_endpoint"`
+		DirectorAdvertiseEndpoints []string `json:"director_advertise_endpoints,omitempty"`
+		RegistryEndpoint           string   `json:"namespace_registration_endpoint"`
+		JwksUri                    string   `json:"jwks_uri"`
+		BrokerEndpoint             string   `json:"broker_endpoint"`
 	}
 
 	discoveryOptions struct {
@@ -71,9 +76,11 @@ type (
 var (
 	MetadataTimeoutErr *MetadataErr = &MetadataErr{msg: "Timeout when querying metadata"}
 
-	successTTL      = ttlcache.DefaultTTL
-	failureTTL      = 5 * time.Minute
-	pelicanUrlCache *Cache
+	successTTL        = ttlcache.DefaultTTL
+	failureTTL        = 5 * time.Minute
+	pelicanUrlCache   atomic.Pointer[Cache]
+	globalCacheEgrp   *errgroup.Group
+	globalCacheCancel context.CancelFunc
 
 	// Not a constant, because we want to be able to change it in tests
 	OsdfDiscoveryHost string = "osg-htc.org"
@@ -98,7 +105,22 @@ func SetOsdfDiscoveryHost(host string) (oldHost string, er error) {
 	return
 }
 
-func StartCache() *Cache {
+// ResetState resets the pelican URL cache for testing purposes.
+// This is safe to call from tests to clean up between test runs.
+func ResetState() {
+	if globalCacheCancel != nil {
+		globalCacheCancel()
+		globalCacheCancel = nil
+	}
+	if globalCacheEgrp != nil {
+		// Wait for the cache to fully shut down
+		_ = globalCacheEgrp.Wait()
+		globalCacheEgrp = nil
+	}
+	pelicanUrlCache.Store(nil)
+}
+
+func StartCache(ctx context.Context, egrp *errgroup.Group) *Cache {
 	// Start the cache with a default suppressed loader. Later on when we need to call
 	// Get() on the cache, we can pass in a loader that uses specific DiscoveryOptions
 	baseLoader := getDynamicLoader(
@@ -114,6 +136,14 @@ func StartCache() *Cache {
 	// Start our cache for url metadata
 	// This is stopped in the `Shutdown` method
 	go pelicanURLCache.Start()
+	if egrp != nil {
+		egrp.Go(func() error {
+			<-ctx.Done()
+			pelicanURLCache.DeleteAll()
+			pelicanURLCache.Stop()
+			return nil
+		})
+	}
 	return pelicanURLCache
 }
 
@@ -268,8 +298,13 @@ func startMetadataQuery(ctx context.Context, httpClient *http.Client, ua string,
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
 			err = MetadataTimeoutErr.Wrap(err)
+			err = error_codes.NewResolution_TimeoutError(err)
+		} else if strings.Contains(err.Error(), "connection reset by peer") {
+			err = NewMetadataError(err, "Error occurred when querying for metadata")
+			err = error_codes.NewContact_ConnectionResetError(err)
 		} else {
 			err = NewMetadataError(err, "Error occurred when querying for metadata")
+			err = error_codes.NewResolution_ConnectionFailureError(err)
 		}
 	}
 	return
@@ -323,7 +358,19 @@ func DiscoverFederation(ctx context.Context, httpClient *http.Client, ua string,
 			truncatedMessage = string(body[:1000])
 			truncatedMessage += " [... remainder truncated ...]"
 		}
-		return FederationDiscovery{}, errors.Errorf("Federation metadata discovery failed with HTTP status %d.  Error message: %s", result.StatusCode, truncatedMessage)
+		baseErr := errors.Errorf("Federation metadata discovery failed with HTTP status %d.  Error message: %s", result.StatusCode, truncatedMessage)
+
+		// Wrap based on status code: 5xx are retryable (server errors), 4xx are not retryable (likely typo in URL)
+		if result.StatusCode >= 500 && result.StatusCode < 600 {
+			// 5xx server errors - retryable (transient server issue)
+			return FederationDiscovery{}, error_codes.NewTransferError(baseErr)
+		} else if result.StatusCode >= 400 && result.StatusCode < 500 {
+			// 4xx client errors - not retryable (likely typo in discovery URL)
+			return FederationDiscovery{}, error_codes.NewSpecificationError(baseErr)
+		} else {
+			// Other status codes - wrap as TransferError (retryable by default)
+			return FederationDiscovery{}, error_codes.NewTransferError(baseErr)
+		}
 	}
 
 	metadata = FederationDiscovery{}
@@ -400,17 +447,77 @@ func (p *PelicanURL) PopulateFedInfo(opts ...DiscoveryOption) error {
 	}
 
 	if options.useCached {
-		if pelicanUrlCache == nil {
-			pelicanUrlCache = StartCache()
+		cache := pelicanUrlCache.Load()
+		if cache == nil {
+			// Create a new errgroup and context for the cache lifecycle
+			var cacheCtx context.Context
+			var cacheCancel context.CancelFunc
+			var cacheEgrp *errgroup.Group
+
+			if ctx == nil {
+				cacheCtx, cacheCancel = context.WithCancel(context.Background())
+				cacheEgrp = &errgroup.Group{}
+			} else {
+				// Check if the context already has an errgroup
+				egrp, ok := ctx.Value("errgroup").(*errgroup.Group)
+				if !ok {
+					cacheEgrp = &errgroup.Group{}
+				} else {
+					cacheEgrp = egrp
+				}
+				cacheCtx, cacheCancel = context.WithCancel(ctx)
+			}
+
+			newCache := StartCache(cacheCtx, cacheEgrp)
+
+			// Try to atomically swap nil with the new cache
+			swapped := pelicanUrlCache.CompareAndSwap(nil, newCache)
+			if swapped {
+				// We successfully installed the cache, save the cancel function
+				globalCacheEgrp = cacheEgrp
+				globalCacheCancel = cacheCancel
+				cache = newCache
+			} else {
+				// Someone else beat us to it, try to load their cache
+				// Repeat until we get a non-nil cache
+				for {
+					cache = pelicanUrlCache.Load()
+					if cache != nil {
+						break
+					}
+					// Cache was reset to nil, try to install ours again
+					if pelicanUrlCache.CompareAndSwap(nil, newCache) {
+						globalCacheEgrp = cacheEgrp
+						globalCacheCancel = cacheCancel
+						cache = newCache
+						swapped = true
+						break
+					}
+					// CAS failed again, loop and try to load again
+				}
+				// We're using someone else's cache, so cancel ours
+				if !swapped && cacheCancel != nil {
+					cacheCancel()
+				}
+			}
 		}
 
-		item := pelicanUrlCache.Get(discoveryUrl.String(), ttlcache.WithLoader(getDynamicLoader(WithClient(httpClient), WithContext(ctx))))
+		item := cache.Get(discoveryUrl.String(), ttlcache.WithLoader(getDynamicLoader(WithClient(httpClient), WithContext(ctx))))
 		if item != nil {
 			if item.Value().err != nil {
 				return item.Value().err
 			}
 
 			p.FedInfo = item.Value().fedInfo
+			// The cached federation info carries no discovery endpoint --
+			// the uncached path below stamps it after discovery, and the
+			// TTL cache stores what discovery returned.  Stamp it here too:
+			// callers key on this to attribute a namespace to the
+			// federation it was learned from, and one that arrives empty
+			// silently disables that keying (the director-response cache
+			// refuses to store or match an entry with no federation, so
+			// every object pays a fresh director query).
+			p.FedInfo.DiscoveryEndpoint = discoveryUrl.String()
 			log.Debugln("Using cached federation info for", discoveryUrl.String())
 			return nil
 		}

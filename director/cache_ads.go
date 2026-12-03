@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2025, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -20,9 +20,10 @@ package director
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"net"
-	"net/netip"
+	"math"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
@@ -30,9 +31,13 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/broker"
+	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/utils"
@@ -41,20 +46,71 @@ import (
 type filterType string
 
 const (
-	permFiltered filterType = "permFiltered"     // Read from Director.FilteredServers
-	tempFiltered filterType = "tempFiltered"     // Filtered by web UI, e.g. the server is put in downtime via the director website
-	topoFiltered filterType = "topologyFiltered" // Filtered by Topology, e.g. the server is put in downtime via the OSDF Topology change
-	tempAllowed  filterType = "tempAllowed"      // Read from Director.FilteredServers but mutated by web UI
+	permFiltered     filterType = "permFiltered"     // Read from Director.FilteredServers
+	tempFiltered     filterType = "tempFiltered"     // Filtered by web UI, e.g. the server is put in downtime via the director website
+	serverFiltered   filterType = "serverFiltered"   // Filtered by the server itself, e.g. the server is put in downtime by the server admin
+	shutdownFiltered filterType = "shutdownFiltered" // Filtered by the server itself to block new work during the pre-shutdown drain period
+	topoFiltered     filterType = "topologyFiltered" // Filtered by Topology, e.g. the server is put in downtime via the OSDF Topology change
+	tempAllowed      filterType = "tempAllowed"      // Read from Director.FilteredServers but mutated by web UI
 )
 
 var (
 	// The in-memory cache of xrootd server advertisement, with the key being ServerAd.URL.String()
-	serverAds = ttlcache.New(ttlcache.WithTTL[string, *server_structs.Advertisement](15 * time.Minute))
+	//
+	// To iterate this cache, use getServerAdsSnapshot (or Items when you also need the keys or
+	// Item wrappers). Do not use Range, which is not safe to iterate concurrently with cache writes.
+	serverAds = ttlcache.New(ttlcache.WithTTL[string, *server_structs.Advertisement](param.Director_AdvertisementTTL.GetDuration()),
+		ttlcache.WithDisableTouchOnHit[string, *server_structs.Advertisement]())
 	// The map holds servers that are disabled, with the key being the ServerAd.Name
 	// The map should be idenpendent of serverAds as we want to persist this change in-memory, regardless of the presence of the serverAd
-	filteredServers      = map[string]filterType{}
+	filteredServers = map[string]filterType{}
+
+	// A map of active and future downtimes set by server (Origin/Cache) advertisements, with the key being the ServerAd.Name
+	serverDowntimes = make(map[string][]server_structs.Downtime)
+	// A map of active and future downtimes set by topology, with the key being the ServerAd.Name
+	topologyDowntimes = make(map[string][]server_structs.Downtime)
+	// A map of active and future downtimes set by the federation admin, server admin (via mirrorDowntimeToRegistry), with the key being the ServerAd.Name
+	federationDowntimes = make(map[string][]server_structs.Downtime)
+
+	// Use a single mutex to protect four global maps
 	filteredServersMutex = sync.RWMutex{}
+
+	// The broker dialer we use to connect to services requiring a brokered connection.
+	// Typically, this is for connecting to origins behind a firewall but can also be used
+	// for contacting caches whose web port (necessary for Prometheus monitoring) is behind
+	// a firewall.
+	brokerDialer *broker.BrokerDialer = nil
 )
+
+// getServerAdsSnapshot returns a point-in-time copy of every (non-expired) server
+// advertisement in the cache.
+//
+// Prefer this for iterating serverAds: callers walk their own slice and never hold the
+// cache lock across their work, so cache reads and writes can't be blocked by a slow
+// caller. Use Items directly only when you also need the keys or Item wrappers, and do
+// not use Range to iterate this cache.
+//
+// The *Advertisement pointers this hands back stay readable after the lock is
+// released because a published advertisement is never edited in place.  A
+// server's namespace list changes by recordAd building a whole new
+// Advertisement and replacing the cache entry (see the serverAds.Set below);
+// the ads that advertise.go appends to belong to its own local maps and have
+// not been published yet.  The one field written on a published ad is IOLoad,
+// through the mutex-guarded SetIOLoad.
+//
+// That is what lets a caller hold an index into ad.NamespaceAds across
+// statements instead of copying every candidate as it scans -- getAdsForPath
+// does exactly this. Anything that makes a published ad's namespaces mutable
+// has to revisit those callers first: today a stale index is merely stale,
+// but against a slice that can shrink it becomes an out-of-range panic.
+func getServerAdsSnapshot() []*server_structs.Advertisement {
+	items := serverAds.Items()
+	ads := make([]*server_structs.Advertisement, 0, len(items))
+	for _, item := range items {
+		ads = append(ads, item.Value())
+	}
+	return ads
+}
 
 func (f filterType) String() string {
 	switch f {
@@ -62,6 +118,10 @@ func (f filterType) String() string {
 		return "Permanently Disabled via the director configuration"
 	case tempFiltered:
 		return "Temporarily disabled via the admin website"
+	case serverFiltered:
+		return "Temporarily disabled by the server admin"
+	case shutdownFiltered:
+		return "Disabled due to the server shutdown in progress"
 	case topoFiltered:
 		return "Disabled via the Topology policy"
 	case tempAllowed:
@@ -73,22 +133,143 @@ func (f filterType) String() string {
 	}
 }
 
-// recordAd does following for an incoming ServerAd and []NamespaceAdV2 pair:
+// Set the broker dialer to be used by the director
+func SetBrokerDialer(dialer *broker.BrokerDialer) {
+	brokerDialer = dialer
+}
+
+// HasBrokerForAddr returns true if the director's broker dialer knows about the given address.
+// Returns false if the broker dialer is not set up.
+func HasBrokerForAddr(addr string) bool {
+	if brokerDialer == nil {
+		return false
+	}
+	return brokerDialer.HasBrokerEndpoint(addr)
+}
+
+// Given a server status, return the raw weight that will eventually
+// be smoothed in the EWMA status calculation.
+// Weights should be bounded by (0, 1], where 1 does not adjust the
+// server's ordering and 0 would stick the server at the very end of the list.
+// However, 0 is not included because its multiplication with other load-based
+// weights would destroy information.
+func getRawStatusWeight(status metrics.HealthStatusEnum) float64 {
+	// This weight is used when ordering servers on redirects,
+	// and is only meant to _decrease_ a server's priority, never _increase_ it.
+	// Since these weights are factored into sorting multiplicatively, we assign
+	// "unknown" the multiplicative identity weight.
+	//
+	// There's an additional question about what to do here if the current status
+	// is "unknown" but the previous ad had a known status -- should the status be
+	// imputed, or should we default to 1? For now, it feels safer to make the choice
+	// that doesn't affect sorting, thus "1".
+	xt := 1.0
+	if status <= metrics.StatusDegraded {
+		// Set low weight for degraded or worse.
+		// Note that this also covers StatusShuttingDown, although
+		// that status is completely filtered via a different mechanism.
+		xt = 0.01
+	} else if status == metrics.StatusWarning {
+		// Warnings may be unrelated to IO load, but it's still probably
+		// not great to heavily weight servers reporting warnings.
+		xt = 0.5
+	}
+
+	return xt
+}
+
+// populateEWMAStatusWeight calculates the EWMA status weight for a server advertisement.
+// Each calculation needs several inputs that come from the previous and current server advertisements:
+//   - The previously-derived EWMA status weight (st_1, from oldSAd)
+//   - The current "server status" value (xt, derived from newSAd.Status) -- is bounded by (0, 1] because
+//     0 would completely remove the server from sorting, while 1 has no effect on the server's priority.
+//   - The time since the last status update (deltaT, derived from oldSAd.StatusWeightLastUpdate)
+//
+// For more information about EWMA calculations, see https://en.wikipedia.org/wiki/Exponential_smoothing
+func populateEWMAStatusWeight(newSAd, oldSAd *server_structs.ServerAd) {
+	if newSAd == nil {
+		log.Errorf("internal error; populateEWMAStatusWeight called with nil newSAd")
+		return
+	}
+
+	// Start building pieces from the server ads to apply an EWMA filter
+	// to the server's status weight
+	var statusWeight float64
+	ioStatus := metrics.ParseHealthStatus(newSAd.Status)
+	xt := getRawStatusWeight(ioStatus)
+	t := time.Now()
+
+	// If there is no existing ad, the weight is just the current status
+	if oldSAd == nil {
+		newSAd.StatusWeight = xt
+		newSAd.StatusWeightLastUpdate = t.Unix()
+		return
+	}
+
+	st_1 := oldSAd.StatusWeight
+	// If we received an out-of-bounds previous status weight,
+	// reset it to 1 -- This points to something having gone wrong,
+	// so the safest choice is to avoid affecting the server's sorting.
+	if st_1 <= 0 || st_1 > 1 {
+		st_1 = 1.0
+	}
+	t_1 := oldSAd.StatusWeightLastUpdate
+	deltaT := t.Sub(time.Unix(t_1, 0))
+	if deltaT < 0 {
+		log.Warningf("Negative deltaT detected while calculating EWMA status weight for server %s: %s (previous time: '%d', current time: '%d'). Resetting to 0.",
+			newSAd.Name, deltaT.String(), t_1, t.Unix())
+		deltaT = 0
+	}
+
+	// Using time constant of 5m based on some experimental hand tests -- this feels
+	// reasonably responsive, whereas 10m felt like it overly smoothed things.
+	tao := param.Director_AdaptiveSortEWMATimeConstant.GetDuration()
+	if tao <= 0 {
+		// This should never happen for real servers because config will re-set the value
+		// to the default, but this if statement is in place for unit tests so we can
+		// avoid dividing by zero without adding a bunch of extra config to tests.
+		tao = 5 * time.Minute
+	}
+	alpha := 1 - math.Exp(-float64(deltaT)/float64(tao))
+
+	// Calculate the new status weight using the EWMA formula
+	statusWeight = st_1 + alpha*(xt-st_1)
+	if statusWeight <= 0 || statusWeight > 1 {
+		log.Errorf(
+			"Invalid EWMA status weight for server '%s': computed=%f, previous=%f, raw weight=%f, current status='%s'. "+
+				"Value should be in (0,1]. Resetting to 1.0 (will have no effect on sorting).",
+			newSAd.Name, statusWeight, st_1, xt, newSAd.Status)
+		statusWeight = 1.0
+	}
+	newSAd.StatusWeight = statusWeight
+	newSAd.StatusWeightLastUpdate = t.Unix()
+
+	metrics.PelicanDirectorStatusWeight.With(
+		prometheus.Labels{
+			"server_name": newSAd.Name,
+			"server_url":  newSAd.AuthURL.String(),
+			"server_type": newSAd.Type,
+		},
+	).Set(statusWeight)
+}
+
+// recordAd does following for an incoming ServerAd and []NamespaceAd pair:
 //
 //  1. Update the ServerAd by setting server location and updating server topology attribute
-//  2. Record the ServerAd and NamespaceAdV2 to the TTL cache
+//  2. Record the ServerAd and NamespaceAd to the TTL cache
 //  3. Set up the server `stat` call utilities
 //  4. Set up utilities for collecting origin/health server file transfer test status
 //  5. Return the updated ServerAd. The ServerAd passed in will not be modified
-func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]server_structs.NamespaceAdV2) (updatedAd server_structs.ServerAd) {
-	if err := updateLatLong(ctx, &sAd); err != nil {
-		log.Debugln("Failed to lookup GeoIP coordinates for host", sAd.URL.Host)
-	}
-
+func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]server_structs.NamespaceAd) (updatedAd server_structs.ServerAd) {
 	if sAd.URL.String() == "" {
 		log.Errorf("The URL of the serverAd %#v is empty. Cannot set the TTL cache.", sAd)
 		return
 	}
+
+	if err := updateLatLong(&sAd); err != nil {
+		log.Debugf("Failed to lookup GeoIP coordinates for host %s: %v", sAd.URL.Host, err)
+	}
+
 	// Since servers from topology always use http, while servers from Pelican always use https
 	// we want to ignore the scheme difference when checking duplicates (only consider hostname:port)
 	rawURL := sAd.URL.String() // could be http (topology) or https (Pelican or some topology ones)
@@ -101,12 +282,14 @@ func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]
 		httpsURL = "https://" + strings.TrimPrefix(rawURL, "http://")
 	}
 
-	existing := serverAds.Get(httpURL)
+	// Although we're in `recordAd`, which implies we _DO_ plan to update the incoming
+	// advertisement, it's better not to refresh the expiration until we explicitly intend to do so.
+	existing := serverAds.Get(httpURL, ttlcache.WithDisableTouchOnHit[string, *server_structs.Advertisement]())
 	if existing == nil {
-		existing = serverAds.Get(httpsURL)
+		existing = serverAds.Get(httpsURL, ttlcache.WithDisableTouchOnHit[string, *server_structs.Advertisement]())
 	}
 	if existing == nil {
-		existing = serverAds.Get(rawURL)
+		existing = serverAds.Get(rawURL, ttlcache.WithDisableTouchOnHit[string, *server_structs.Advertisement]())
 	}
 
 	// There's an existing ad in the cache
@@ -124,13 +307,40 @@ func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]
 		if !sAd.FromTopology && !existing.Value().FromTopology { // Only copy the IO Load value for Pelican server
 			sAd.IOLoad = existing.Value().GetIOLoad() // we copy the value from the existing serverAD to be consistent
 		}
+
+		populateEWMAStatusWeight(&sAd, &(existing.Value().ServerAd))
+	} else {
+		// If there is no existing ad, the status weight will be set to the current raw weight
+		populateEWMAStatusWeight(&sAd, nil)
 	}
 
 	ad := server_structs.Advertisement{ServerAd: sAd, NamespaceAds: *namespaceAds}
 
-	customTTL := param.Director_AdvertisementTTL.GetDuration()
+	adTTL := time.Until(sAd.Expiration)
+	if sAd.Expiration.IsZero() {
+		adTTL = param.Director_AdvertisementTTL.GetDuration()
+		// Handle unit tests that do not initialize default config
+		if adTTL == 0 {
+			log.Info(param.Director_AdvertisementTTL.GetName(), "is set to 0; increasing to 15 minutes")
+			adTTL = 15 * time.Minute
+		}
+	} else if adTTL <= 0 {
+		return
+	}
 
-	serverAds.Set(ad.URL.String(), &server_structs.Advertisement{ServerAd: sAd, NamespaceAds: *namespaceAds}, customTTL)
+	serverAds.Set(ad.URL.String(), &server_structs.Advertisement{ServerAd: sAd, NamespaceAds: *namespaceAds}, adTTL)
+
+	// Inform the global broker dialer about the new server ad
+	if sAd.BrokerURL.Host != "" && brokerDialer != nil {
+		sType := server_structs.NewServerType()
+		sType.SetString(sAd.Type)
+		log.Debugf("Director registering broker endpoint for %s WebURL=%s BrokerURL=%s", sAd.Type, sAd.WebURL.Host, sAd.BrokerURL.String())
+		brokerDialer.UseBroker(sType, sAd.WebURL.Host, sAd.BrokerURL.String(), sAd.RegistryPrefix)
+		if sAd.Type == server_structs.OriginType.String() {
+			log.Debugf("Director registering broker endpoint for Origin DataURL=%s", sAd.URL.Host)
+			brokerDialer.UseBroker(sType, sAd.URL.Host, sAd.BrokerURL.String(), sAd.RegistryPrefix)
+		}
+	}
 
 	// Prepare `stat` call utilities for all servers regardless of its source (topology or Pelican)
 	func() {
@@ -140,23 +350,38 @@ func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]
 		if !ok || statUtil.Errgroup == nil {
 			baseCtx, cancel := context.WithCancel(ctx)
 			concLimit := param.Director_StatConcurrencyLimit.GetInt()
-			// If the value is not set, set to -1 to remove the limit
-			if concLimit == 0 {
-				concLimit = -1
+			// If the value is not set or negative, then we provide a modest default;
+			// we don't want to permit an unbounded number of queries due to potential
+			// memory usage.
+			if concLimit <= 0 {
+				log.Warningln("Concurrency limit 'Director.StatConcurrencyLimit' must be positive; ignoring value", concLimit, "and using 100 instead")
+				concLimit = 100
 			}
 			statErrGrp := utils.Group{}
 			statErrGrp.SetLimit(concLimit)
+			cap := param.Director_CachePresenceCapacity.GetInt()
+			// Ensure the capacity is a positive integer; zero indicates
+			// "unbounded" (bad) and a negative value gets cast to uint64,
+			// becoming an effectively unbounded number (also bad)
+			if cap <= 0 {
+				log.Warningln("Object presence cache limit 'Director.CachePresenceCapacity' must be positive; ignoring value", cap, "and using 100 instead")
+				cap = 100
+			}
 			newUtil := serverStatUtil{
 				Errgroup: &statErrGrp,
 				Cancel:   cancel,
 				Context:  baseCtx,
-				ResultCache: ttlcache.New[string, *objectMetadata](
+				ResultCache: ttlcache.New(
 					ttlcache.WithTTL[string, *objectMetadata](param.Director_CachePresenceTTL.GetDuration()),
 					ttlcache.WithDisableTouchOnHit[string, *objectMetadata](),
-					ttlcache.WithCapacity[string, *objectMetadata](uint64(param.Director_CachePresenceCapacity.GetInt())),
+					ttlcache.WithCapacity[string, *objectMetadata](uint64(cap)),
 				),
 			}
-			statUtils[ad.URL.String()] = newUtil
+			log.Debugln("Creating a new stat cache with capacity", cap, "for endpoint ", ad.URL.String())
+			// The result cache TTL is stopped when the `serverAds` struct is evicted.  This  occurs
+			// when the server is cleanly shut down, preventing this goroutine from leaking.
+			go newUtil.ResultCache.Start()
+			statUtils[ad.URL.String()] = &newUtil
 		}
 	}()
 
@@ -192,7 +417,7 @@ func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]
 							Status:        HealthStatusInit,
 						}
 						errgrp.Go(func() error {
-							LaunchPeriodicDirectorTest(cancelCtx, sAd)
+							LaunchPeriodicDirectorTest(cancelCtx, ad.URL.String())
 							return nil
 						})
 						log.Debugf("New director test suite issued for %s %s. Errgroup was evicted", string(ad.Type), ad.URL.String())
@@ -200,7 +425,7 @@ func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]
 						// Existing errorgroup still working
 						cancelCtx, cancel := context.WithCancel(existingUtil.ErrGrpContext)
 						started := existingUtil.ErrGrp.TryGo(func() error {
-							LaunchPeriodicDirectorTest(cancelCtx, sAd)
+							LaunchPeriodicDirectorTest(cancelCtx, ad.URL.String())
 							return nil
 						})
 						if !started {
@@ -230,7 +455,7 @@ func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]
 				Status:        HealthStatusInit,
 			}
 			errgrp.Go(func() error {
-				LaunchPeriodicDirectorTest(cancelCtx, sAd)
+				LaunchPeriodicDirectorTest(cancelCtx, ad.URL.String())
 				return nil
 			})
 		}
@@ -239,149 +464,421 @@ func recordAd(ctx context.Context, sAd server_structs.ServerAd, namespaceAds *[]
 	return sAd
 }
 
-func updateLatLong(ctx context.Context, ad *server_structs.ServerAd) error {
+// Update the lat/long and newer Coordinate field for a given server ad
+// The Coordinate field also provides provenance info about the coordinate
+// (e.g. whether it comes from MaxMind or an override in config). When an
+// error is encountered, the lat/long is left as the default initialized
+// value of (0.0, 0.0) and an error is returned.
+// Metrics for server GeoIP failure are handled in getServerCoordinate().
+func updateLatLong(ad *server_structs.ServerAd) error {
 	if ad == nil {
-		return errors.New("Cannot provide a nil ad to UpdateLatLong")
+		return errors.New("cannot provide a nil ad to UpdateLatLong")
 	}
-	hostname := strings.Split(ad.URL.Host, ":")[0]
-	ip, err := net.LookupIP(hostname)
+
+	coord, err := getServerCoordinate(*ad)
 	if err != nil {
-		return err
+		// The error condition will return a null lat/long (0.0, 0.0)
+		return errors.Wrapf(err, "failed to get coordinate for %s server %s", ad.Type, ad.Name)
 	}
-	if len(ip) == 0 {
-		return fmt.Errorf("unable to find an IP address for hostname %s", hostname)
-	}
-	addr, ok := netip.AddrFromSlice(ip[0])
-	if !ok {
-		return errors.New("Failed to create address object from IP")
-	}
-	// NOTE: If GeoIP resolution of this address fails, lat/long are set to 0.0 (the null lat/long)
-	// This causes the server to be sorted to the end of the list whenever the Director requires distance-aware sorting.
-	lat, long, err := getLatLong(ctx, addr)
-	if err != nil {
-		return err
-	}
-	ad.Latitude = lat
-	ad.Longitude = long
+	ad.Latitude = coord.Lat
+	ad.Longitude = coord.Long
+	ad.Coordinate = coord
+
 	return nil
 }
 
-func matchesPrefix(reqPath string, namespaceAds []server_structs.NamespaceAdV2) *server_structs.NamespaceAdV2 {
-	var best *server_structs.NamespaceAdV2
+// Apply downtimes provided by Origin/Cache server advertisements to
+// the director's in-memory state for the given server.
+//
+// This function is for the following cases:
+// 1. Origin/Cache server running Pelican version <= v7.21
+// 2. Origin/Cache server in v7.22 or later, but it contains downtimes created before v7.22 by the server admin
+// 3. Origin/Cache server in v7.22 or later, creates downtimes without mirroring to the Registry (extremely rare)
+func applyServerDowntimes(serverName string, downtimes []server_structs.Downtime) {
+	filteredServersMutex.Lock()
+	defer filteredServersMutex.Unlock()
 
-	for _, namespace := range namespaceAds {
-		serverPath := namespace.Path
-		if strings.Compare(serverPath, reqPath) == 0 {
-			return &namespace
-		}
-
-		// Some namespaces in Topology already have the trailing /, some don't
-		// Perhaps this should be standardized, but in case it isn't we need to
-		// handle it throughout this function. Note that reqPath already has the
-		// tail from being called by GetAdsForPath
-		if serverPath[len(serverPath)-1:] != "/" {
-			serverPath += "/"
-		}
-
-		// The assignment of best doesn't account for the trailing / that we need to consider
-		// Account for that by setting up a tmpBest string that adds the / if needed
-		var tmpBest string
-		if best != nil {
-			tmpBest = best.Path
-			if tmpBest[len(tmpBest)-1:] != "/" {
-				tmpBest += "/"
-			}
-		}
-
-		// Make the len comparison with tmpBest, because serverPath is one char longer now
-		if strings.HasPrefix(reqPath, serverPath) && len(serverPath) > len(tmpBest) {
-			if best == nil {
-				best = new(server_structs.NamespaceAdV2)
-			}
-			*best = namespace
+	// Helper function to clear any stale serverFiltered entry and removing cached server downtimes
+	clearDowntimeSetByServerAd := func() {
+		delete(serverDowntimes, serverName)
+		if existingFilterType, isServerFiltered := filteredServers[serverName]; isServerFiltered && existingFilterType == serverFiltered {
+			delete(filteredServers, serverName)
 		}
 	}
-	return best
+
+	// No downtimes provided (nil or empty slice): clear cached entry and remove stale serverFiltered
+	if len(downtimes) == 0 {
+		clearDowntimeSetByServerAd()
+		return
+	}
+
+	// Filter out Origin/Cache-set downtimes already tracked via federationDowntimes so we don't duplicate entries.
+	if len(downtimes) > 0 && len(federationDowntimes) > 0 {
+		// Build a set of downtime UUIDs that are already tracked via federationDowntimes for this server, named "done"
+		done := make(map[string]struct{})
+		fedList := federationDowntimes[serverName]
+		for _, fedDT := range fedList {
+			if fedDT.UUID == "" {
+				continue
+			}
+			done[fedDT.UUID] = struct{}{}
+		}
+
+		if len(done) > 0 {
+			// leftDowntimes represents the server-set downtimes that are not tracked via federationDowntimes
+			// i.e. the downtimes that are set by the server admin before 7.22
+			leftDowntimes := make([]server_structs.Downtime, 0, len(downtimes))
+			for _, dt := range downtimes {
+				if dt.UUID == "" {
+					log.Errorf("A server admin-set downtime %#v has no UUID", dt)
+				}
+				if _, exists := done[dt.UUID]; exists {
+					continue
+				}
+				leftDowntimes = append(leftDowntimes, dt)
+			}
+			downtimes = leftDowntimes
+		}
+	}
+
+	// When all downtimes are already tracked via federationDowntimes, we still need to ensure
+	// that any active downtime is immediately applied to filteredServers. This handles the case
+	// where a server wakes up mid-downtime: the registry poll may not have run yet, so we must
+	// apply the filter right away based on what's already in federationDowntimes.
+	if len(downtimes) == 0 {
+		clearDowntimeSetByServerAd()
+		// Check federationDowntimes for any active downtime and apply filter immediately
+		applyActiveDowntimeFilter(serverName)
+		return
+	}
+
+	// Update cached downtimes
+	serverDowntimes[serverName] = downtimes
+
+	// Determine whether any provided downtime is currently active
+	now := time.Now().UTC().UnixMilli()
+	active := false
+	for _, dt := range downtimes {
+		if dt.StartTime <= now && (dt.EndTime >= now || dt.EndTime == server_structs.IndefiniteEndTime) {
+			active = true
+			break
+		}
+	}
+
+	existingFilterType, isServerFiltered := filteredServers[serverName]
+	if active {
+		// Only set serverFiltered if no other filter exists
+		if !isServerFiltered {
+			filteredServers[serverName] = serverFiltered
+		}
+	} else {
+		// No active downtime: clear only if it was previously set by the server
+		if isServerFiltered && existingFilterType == serverFiltered {
+			delete(filteredServers, serverName)
+		}
+	}
 }
 
-func getAdsForPath(reqPath string) (originNamespace server_structs.NamespaceAdV2, originAds []server_structs.ServerAd, cacheAds []server_structs.ServerAd) {
-	skippedServers := []server_structs.ServerAd{}
+// isServerInDowntime checks if a server is in the filteredServers map with an active filter.
+// A server is considered in downtime if it exists in filteredServers with any filter type except tempAllowed.
+func isServerInDowntime(serverName string) bool {
+	filteredServersMutex.RLock()
+	defer filteredServersMutex.RUnlock()
 
-	// Clean the path, but re-append a trailing / to deal with some namespaces
-	// from topo that have a trailing /
-	reqPath = path.Clean(reqPath)
-	reqPath += "/"
+	existingFilterType, isServerFiltered := filteredServers[serverName]
+	return isServerFiltered && existingFilterType != tempAllowed
+}
 
-	// Iterate through all of the server ads. For each "item", the key
-	// is the server ad itself (either cache or origin), and the value
-	// is a slice of namespace prefixes are supported by that server
-	var best *server_structs.NamespaceAdV2
-	ads := []*server_structs.Advertisement{}
-	for _, item := range serverAds.Items() {
-		ads = append(ads, item.Value())
+// applyActiveDowntimeFilter checks federationDowntimes for any active downtime for the given server
+// and applies the tempFiltered filter immediately if found. This ensures that when a server wakes up
+// mid-downtime, it is blocked right away without waiting for the next registry poll.
+//
+// This function expects to be called with filteredServersMutex already locked.
+func applyActiveDowntimeFilter(serverName string) {
+	fedList, ok := federationDowntimes[serverName]
+	if !ok || len(fedList) == 0 {
+		return
 	}
-	sortedAds := sortServerAdsByTopo(ads)
-	for _, ad := range sortedAds {
-		if filtered, ft := checkFilter(ad.Name); filtered {
-			log.Debugf("Skipping %s server %s as it's in the filtered server list with type %s", ad.Type, ad.Name, ft)
-			continue
+
+	now := time.Now().UTC().UnixMilli()
+	for _, dt := range fedList {
+		if dt.StartTime <= now && (dt.EndTime >= now || dt.EndTime == server_structs.IndefiniteEndTime) {
+			// Found an active downtime; apply filter if not already filtered
+			if _, alreadyFiltered := filteredServers[serverName]; !alreadyFiltered {
+				filteredServers[serverName] = tempFiltered
+			}
+			return
 		}
-		if ns := matchesPrefix(reqPath, ad.NamespaceAds); ns != nil {
-			if best == nil || len(ns.Path) > len(best.Path) {
-				best = ns
-				// If anything was previously set by a namespace that constituted a shorter
-				// prefix, we overwrite that here because we found a better ns. We also clear
-				// the other slice of server ads, because we know those aren't good anymore
-				if ad.Type == server_structs.OriginType.String() {
-					originAds = []server_structs.ServerAd{ad.ServerAd}
-					cacheAds = []server_structs.ServerAd{}
-				} else if ad.Type == server_structs.CacheType.String() {
-					originAds = []server_structs.ServerAd{}
-					cacheAds = []server_structs.ServerAd{ad.ServerAd}
+	}
+}
+
+// Get cached downtimes from registry, topology and servers themselves.
+// Return downtimes for all servers or a specific server if serverName is provided.
+func getCachedDowntimes(serverName string) ([]server_structs.Downtime, error) {
+	filteredServersMutex.RLock()
+	defer filteredServersMutex.RUnlock()
+
+	// helper to collect one server's downtimes
+	collect := func(name string) []server_structs.Downtime {
+		out := make([]server_structs.Downtime, 0)
+
+		// Use a set and a helper function to deduplicate downtimes by their snapshot string
+		seen := make(map[string]struct{})
+		appendUnique := func(list []server_structs.Downtime) {
+			for _, dt := range list {
+				key := downtimeSnap(dt)
+				if _, ok := seen[key]; ok {
+					continue
 				}
-			} else if ns.Path == best.Path {
-				// If the current is from Pelican but the best is from topology
-				// then replace the topology best by Pelican best
-				if !ns.FromTopology && best.FromTopology {
-					best = ns
-				}
-				// We treat serverAds differently from namespace
-				if ad.Type == server_structs.OriginType.String() {
-					// For origin, if there's no origin in the list yet, and there's a matched one from topology, then add it
-					// However, if the first one is from Topology but the second matched one is from Pelican, replace it (repeat this process)
-					if len(originAds) == 0 {
-						originAds = append(originAds, ad.ServerAd)
-					} else {
-						if originAds[len(originAds)-1].FromTopology == ad.FromTopology {
-							originAds = append(originAds, ad.ServerAd)
-						} else if !ad.FromTopology {
-							// Incoming ad is from Pelican and current last item in originAd is from Topology:
-							// clear originAds and put Pelican server in
-							skippedServers = append(skippedServers, originAds...)
-							originAds = []server_structs.ServerAd{ad.ServerAd}
-						} else {
-							// Incoming ad is from Topology but current last item in originAd is from Pelican: skip
-							skippedServers = append(skippedServers, ad.ServerAd)
-							continue
-						}
-					}
-				} else if ad.Type == server_structs.CacheType.String() {
-					// For caches, we allow both server from Topology and Pelican to serve the same namespace
-					cacheAds = append(cacheAds, ad.ServerAd)
-				}
+				seen[key] = struct{}{}
+				out = append(out, dt)
 			}
 		}
+
+		// Collect downtimes from all sources
+		if list, ok := serverDowntimes[name]; ok {
+			appendUnique(list)
+		}
+		if list, ok := topologyDowntimes[name]; ok {
+			appendUnique(list)
+		}
+		if list, ok := federationDowntimes[name]; ok {
+			appendUnique(list)
+		}
+		return out
 	}
 
-	if best != nil {
-		originNamespace = *best
+	if serverName != "" {
+		return collect(serverName), nil
 	}
-	if len(skippedServers) > 0 {
-		log.Debugf(
-			"getAdsForPath: The following matched servers from OSDF topology are skipped for the request path %s: %s",
-			reqPath,
-			server_structs.ServerAdsToServerNameURL(skippedServers),
-		)
+
+	// If no serverName is provided, return downtimes for all servers
+	seen := map[string]struct{}{}
+	for name := range serverDowntimes {
+		seen[name] = struct{}{}
 	}
-	return
+	for name := range topologyDowntimes {
+		seen[name] = struct{}{}
+	}
+	for name := range federationDowntimes {
+		seen[name] = struct{}{}
+	}
+
+	result := make([]server_structs.Downtime, 0)
+	for name := range seen {
+		result = append(result, collect(name)...)
+	}
+
+	return result, nil
+}
+
+func downtimeSnap(dt server_structs.Downtime) string {
+	if dt.UUID != "" {
+		return dt.UUID
+	}
+	return fmt.Sprintf("%s|%s|%d|%d|%d", dt.ServerName, dt.Source, dt.StartTime, dt.EndTime, dt.CreatedAt)
+}
+
+// getRegistryDowntimes fetches all downtime information from the Registry.
+// It returns both active and future downtimes from all sources (registry, origin, cache).
+func getRegistryDowntimes(ctx context.Context) ([]server_structs.Downtime, error) {
+	fedInfo, err := config.GetFederation(ctx)
+	if err != nil || fedInfo.RegistryEndpoint == "" {
+		log.Error("Failed to get federation info: ", err)
+		return nil, errors.Wrap(err, "failed to get federation info")
+	}
+
+	registryEndpointURL, err := url.Parse(fedInfo.RegistryEndpoint)
+	if err != nil {
+		log.Error("Failed to parse registry endpoint URL: ", err)
+		return nil, errors.Wrap(err, "failed to parse registry endpoint URL")
+	}
+
+	// Construct the registry downtime list URL to get active and future downtimes
+	// Fetch all sources (registry, origin, cache) so Director can persist server-originated downtimes
+	registryEndpointURL.Path = path.Join(registryEndpointURL.Path, "api", "v1.0", "downtime")
+
+	registryDowntimeListURL := registryEndpointURL.String()
+
+	tr := config.GetTransport()
+	respData, err := utils.MakeRequest(ctx, tr, registryDowntimeListURL, "GET", nil, nil)
+	if err != nil {
+		log.Error("Failed to get downtimes from the registry: ", err)
+		return nil, errors.Wrap(err, "failed to get downtimes from the registry")
+	}
+
+	var downtimes []server_structs.Downtime
+	err = json.Unmarshal(respData, &downtimes)
+	if err != nil {
+		log.Errorf("Failed to unmarshal response into JSON: %v", err)
+		return nil, errors.Wrap(err, "failed to unmarshal response into JSON")
+	}
+
+	return downtimes, nil
+}
+
+// formatServerDowntimes processes registry downtimes to align server names with the Director's in-memory state.
+// For running servers, it converts ServerID to the actual server name from serverAds.
+// For offline servers, it keeps the original downtime entry for display purposes.
+//
+// All downtimes are returned and used for both display and filtering. Filtering offline servers
+// is harmless - the filter entries sit unused until the server comes online, at which point
+// they ensure the server is immediately blocked without waiting for the next registry poll.
+func formatServerDowntimes(registryDowntimes []server_structs.Downtime, ads map[string]*ttlcache.Item[string, *server_structs.Advertisement]) ([]server_structs.Downtime, error) {
+	// Build a prefix→name map to convert legacy downtime entries' server name (prefix)
+	// to actual server name. Similarly, build a serverID→name map.
+	prefixToName := make(map[string]string, len(ads))
+	serverIDToName := make(map[string]string, len(ads))
+	for _, ad := range ads {
+		prefixToName[ad.Value().RegistryPrefix] = ad.Value().Name
+		if ad.Value().ServerID != "" {
+			serverIDToName[ad.Value().ServerID] = ad.Value().Name
+		}
+	}
+
+	allDowntimes := make([]server_structs.Downtime, 0, len(registryDowntimes))
+
+	for i := 0; i < len(registryDowntimes); i++ {
+		downtime := registryDowntimes[i]
+		// If this entry doesn't have a server ID, it means it's an old downtime entry (recorded before v7.22),
+		// where the server name is the prefix. This block is for backward compatibility.
+		if downtime.ServerID == "" {
+			name, found := prefixToName[downtime.ServerName]
+			if found {
+				// Convert the server name from prefix to actual server name
+				downtime.ServerName = name
+			}
+			// If not found, keep original ServerName (prefix) for display
+		} else {
+			name, found := serverIDToName[downtime.ServerID]
+			if found {
+				downtime.ServerName = name
+			}
+			// If not found, keep original ServerName for display
+		}
+		allDowntimes = append(allDowntimes, downtime)
+	}
+
+	return allDowntimes, nil
+}
+
+// applyDowntimeFilters builds new filter and federation downtime maps based on the current registry data.
+// Callers remain responsible for handling synchronization (lock) and updating the shared state.
+func applyDowntimeFilters(
+	allDowntimes []server_structs.Downtime,
+	currentFilters map[string]filterType,
+	currentFederationDowntimes map[string][]server_structs.Downtime,
+) (map[string]filterType, map[string][]server_structs.Downtime) {
+	newFilters := make(map[string]filterType, len(currentFilters))
+	for key, val := range currentFilters {
+		if val == tempFiltered {
+			continue
+		}
+		newFilters[key] = val
+	}
+
+	// Build a new map to replace the in-memory federationDowntimes map
+	newFederationDowntimes := make(map[string][]server_structs.Downtime, len(currentFederationDowntimes))
+	currentTime := time.Now().UTC().UnixMilli()
+
+	// Save all downtimes for display and apply filtering
+	// Filtering offline servers is harmless - entries sit unused until the server comes online,
+	// at which point applyActiveDowntimeFilter uses them to immediately block the server
+	for _, downtime := range allDowntimes {
+		newFederationDowntimes[downtime.ServerName] = append(newFederationDowntimes[downtime.ServerName], downtime)
+
+		// Check existing downtime filter
+		originalFilterType, hasOriginalFilter := newFilters[downtime.ServerName]
+
+		// If this server is already put in downtime (and not tempAllowed), skip
+		if hasOriginalFilter && originalFilterType != tempAllowed {
+			continue
+		}
+
+		// If it is an active downtime, add it to the filteredServers map
+		if currentTime >= downtime.StartTime && (currentTime <= downtime.EndTime || downtime.EndTime == -1) {
+			newFilters[downtime.ServerName] = tempFiltered
+		}
+	}
+
+	return newFilters, newFederationDowntimes
+}
+
+// updateDowntimeFromRegistry fetches downtime information from the Registry and applies it
+// to the Director's in-memory state. This includes both federation-set downtimes and
+// server-originated downtimes that have been persisted to the Registry.
+func updateDowntimeFromRegistry(ctx context.Context) error {
+	// Get all downtime information from the registry
+	registryDowntimes, err := getRegistryDowntimes(ctx)
+	if err != nil {
+		return err
+	}
+
+	// If `registryDowntimes` is empty, it means there's no downtime set by federation/origin/cache admin,
+	// or the downtime is expired (deleted). In either case, we still need to proceed to use
+	// it to update `filteredServers` and `federationDowntimes`, clearing out stale info.
+
+	// Snapshot serverAds before locking filteredServersMutex. The two have independent
+	// locks; never hold filteredServersMutex across a serverAds access, so that the order
+	// in which they are acquired can't vary between call sites.
+	ads := serverAds.Items() // only used to map server names below
+
+	filteredServersMutex.Lock()
+	defer filteredServersMutex.Unlock()
+
+	// Format downtimes to align server names with Director's in-memory state
+	allDowntimes, err := formatServerDowntimes(registryDowntimes, ads)
+	if err != nil {
+		return err
+	}
+
+	// Create new filters as needed and apply them
+	newFilters, newFederation := applyDowntimeFilters(
+		allDowntimes,
+		filteredServers,
+		federationDowntimes,
+	)
+	filteredServers = newFilters
+	federationDowntimes = newFederation
+
+	return nil
+}
+
+// Periodically fetch the downtimes set by Federation admin in the Registry
+func PeriodicFedDowntimeReload(ctx context.Context, egrp *errgroup.Group) {
+	refreshInterval := param.Director_RegistryQueryInterval.GetDuration()
+	ticker := time.NewTicker(refreshInterval)
+
+	if err := updateDowntimeFromRegistry(ctx); err != nil {
+		log.Errorf("Failed to fetch the downtimes set by federation admin from the Registry: %v", err)
+	}
+	log.Debug("Federation downtimes updated successfully")
+
+	egrp.Go(func() error {
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				err := updateDowntimeFromRegistry(ctx)
+				if err != nil {
+					log.Errorf("Failed to fetch the downtimes set by federation admin from the Registry: %v", err)
+				}
+				log.Debug("Federation downtimes updated successfully")
+			case <-ctx.Done():
+				log.Debug("Periodic fetch for federation downtimes terminated")
+				return nil
+			}
+		}
+	})
+}
+
+// Clears the in-memory cache of server ads
+func ClearServerAds() {
+	serverAds.DeleteAll()
+}
+
+// init registers the director ClearServerAds function with the config package
+func init() {
+	config.ClearServerAdsCallback = ClearServerAds
 }

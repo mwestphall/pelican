@@ -26,6 +26,7 @@ export interface ParameterMetadata {
   description: string;
   type:
     | 'bool'
+    | 'byterate'
     | 'filename'
     | 'duration'
     | 'int'
@@ -35,6 +36,7 @@ export interface ParameterMetadata {
     | 'stringSlice';
   default: string;
   components: string[];
+  hidden?: boolean;
 }
 
 export type ParameterValue =
@@ -51,7 +53,9 @@ export type ParameterValue =
   | IPMapping[]
   | GeoIPOverride[]
   | Export[]
-  | Lot[];
+  | PolicyDefinition[]
+  | StorageDir[]
+  | TieringTarget[];
 
 export type ParameterValueRecord = { [key: string]: ParameterValue };
 
@@ -114,6 +118,9 @@ export type Action = 'read' | 'modify' | 'create';
 export interface AuthorizationTemplate {
   actions: Action[];
   prefix: string;
+  users?: string[];
+  groups?: string[];
+  group_regexes?: string[];
 }
 
 export interface IPMappingAll {
@@ -139,6 +146,28 @@ export interface Export {
   federationprefix: string;
   capabilities: Capability[];
   sentinellocation: string;
+}
+
+export interface StorageDir {
+  path: string;
+  maxsize: string;
+  highwatermarkpercentage: number;
+  lowwatermarkpercentage: number;
+}
+
+export interface TieringTarget {
+  providerurl: string;
+  serviceurl: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  urlstyle: string;
+  accesskeyfile: string;
+  secretkeyfile: string;
+  maxsize: string;
+  highwatermarkpercentage: number;
+  lowwatermarkpercentage: number;
+  adoptexisting: boolean;
 }
 
 export interface Path {
@@ -168,6 +197,17 @@ export interface Lot {
   owner: string;
   paths: Path[];
   managementpolicyattrs: ManagementPolicyAttrs;
+}
+
+export type PurgeType = 'del' | 'exp' | 'opp' | 'ded';
+
+export interface PolicyDefinition {
+  policyname: string;
+  purgeorder: [PurgeType, PurgeType, PurgeType, PurgeType];
+  discoverprefixes: boolean;
+  mergelocalwithdiscovered: boolean;
+  divideunallocated: boolean;
+  lots: Lot[];
 }
 
 export type Config = {

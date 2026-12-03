@@ -4,7 +4,6 @@ import { Chart } from 'react-chartjs-2';
 import {
   CategoryScale,
   Chart as ChartJS,
-  ChartDataset,
   Colors,
   Filler,
   Legend,
@@ -89,7 +88,7 @@ export const BytesTransferred = () => {
 
   useEffect(() => {
     setLoading(false);
-  });
+  }, [setLoading]);
 
   // const chartData = {
   //   labels: data.labels,

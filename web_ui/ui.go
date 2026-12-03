@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -20,19 +20,23 @@ package web_ui
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"embed"
 	"fmt"
-	"math/rand"
+	builtin_log "log"
+	"math/big"
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -46,23 +50,95 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
 
+	"github.com/pelicanplatform/pelican/api_token"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/token"
+	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
 var (
 
 	//go:embed frontend/out/*
 	webAssets         embed.FS
-	serverPages       = []string{"director", "registry", "origin", "cache"}
-	publicAccessPages = []string{"director", "registry"}      // UI pages that allow unauthenticated users to access.
-	adminAccessPages  = []string{"config", "origin", "cache"} // UI pages that allow non-admin users to access. Note that this is different from "publicView" where unauthenticated users can access the page
+	serverPages       = []string{"director", "registry", "origin", "cache", "transfer"}
+	publicAccessPages = []string{"director", "registry"} // UI pages that allow unauthenticated users to access.
+	// adminAccessPages lists UI roots that REQUIRE system-admin privilege
+	// (the middleware redirects logged-in non-admins to /view/403/ and
+	// unauthenticated users to /view/login/).
+	//
+	// "origin" was previously here but the page now ships a NonAdminHome
+	// component that's specifically meant to be visible to non-admins —
+	// the page picks AdminHome vs. NonAdminHome based on /whoami's role
+	// claim. Gating /view/origin/ at the middleware level forced a 403
+	// before that role-aware switch could even run, which broke
+	// post-login flows whose returnURL pointed at the origin home for a
+	// non-admin user (e.g. a freshly-AUP-reset user redirecting back).
+	adminAccessPages = []string{"config", "cache", "transfer"}
 )
 
 const notFoundFilePath = "frontend/out/404/index.html"
+
+// isSafeRedirectURL checks whether a redirect target is a relative
+// path (no scheme or host), preventing open-redirect attacks.
+//
+// We reject anything that:
+//   - is empty
+//   - has any leading whitespace (some browsers strip control chars
+//     before parsing the URL, so " //evil.com" can become "//evil.com"
+//     and turn into a same-protocol cross-origin redirect)
+//   - has a scheme (https://, javascript:, data:)
+//   - has a host (parsed.Host != "")
+//   - is a protocol-relative URL ("//evil.com")
+//   - starts with a backslash, which some browsers treat as a path
+//     separator and combine with a following slash to land on a host
+func isSafeRedirectURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	// Strip nothing -- but reject if there is anything to strip. A leading
+	// control character (space, tab, newline, etc.) is a strong signal
+	// that something is trying to bypass the parser.
+	if rawURL != strings.TrimLeft(rawURL, " \t\r\n\v\f") {
+		return false
+	}
+	// "//host/path" is a protocol-relative URL; some parsers/browsers
+	// resolve it against the current scheme, which lets an attacker
+	// redirect to a same-protocol foreign host.
+	if strings.HasPrefix(rawURL, "//") {
+		return false
+	}
+	// Backslashes can be normalized to slashes by some browsers and turn
+	// "/\evil.com" into "//evil.com".
+	if strings.HasPrefix(rawURL, `\`) || strings.HasPrefix(rawURL, `/\`) {
+		return false
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	// Reject absolute URLs (scheme or host set).
+	return parsed.Scheme == "" && parsed.Host == ""
+}
+
+type CreateApiTokenReq struct {
+	Name       string   `json:"name"`
+	Expiration string   `json:"expiration"` // RFC3339 format, if not provided or "never" or "", token will not expire
+	Scopes     []string `json:"scopes"`
+}
+
+// Initialize a hot restart of the server
+func hotRestartServer(ctx *gin.Context) {
+	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+		Status: server_structs.RespOK,
+		Msg:    "Server hot restart initiated",
+	})
+	config.RestartFlag <- true
+}
 
 func getConfigValues(ctx *gin.Context) {
 	user := ctx.GetString("User")
@@ -73,7 +149,7 @@ func getConfigValues(ctx *gin.Context) {
 		})
 		return
 	}
-	rawConfig, err := param.UnmarshalConfig(viper.GetViper())
+	rawConfig, err := param.UnmarshalConfig()
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -163,7 +239,24 @@ func getEnabledServers(ctx *gin.Context) {
 		return
 	}
 
-	ctx.JSON(200, gin.H{"servers": enabledServers})
+	// standaloneOrigin tells the web UI that this server deliberately has no
+	// federation behind it, so it can drop the registration status, downtime, and
+	// federation-overview affordances instead of rendering them as broken.
+	ctx.JSON(200, gin.H{
+		"servers":          enabledServers,
+		"standaloneOrigin": config.IsStandaloneOrigin(),
+	})
+}
+
+func getVersionHandler(ctx *gin.Context) {
+	response := gin.H{
+		"version":     config.GetVersion(),
+		"buildDate":   config.GetBuiltDate(),
+		"buildCommit": config.GetBuiltCommit(),
+		"builtBy":     config.GetBuiltBy(),
+	}
+
+	ctx.JSON(http.StatusOK, response)
 }
 
 func handleGlobusPages(ctx *gin.Context) {
@@ -226,7 +319,8 @@ func handleWebUIRedirect(ctx *gin.Context) {
 		if (serverName == "director" && !config.IsServerEnabled(server_structs.DirectorType)) ||
 			(serverName == "registry" && !config.IsServerEnabled(server_structs.RegistryType)) ||
 			(serverName == "origin" && !config.IsServerEnabled(server_structs.OriginType)) ||
-			(serverName == "cache" && !config.IsServerEnabled(server_structs.CacheType)) {
+			(serverName == "cache" && !config.IsServerEnabled(server_structs.CacheType)) ||
+			(serverName == "transfer" && !config.IsServerEnabled(server_structs.TransferType)) {
 			file, _ := webAssets.ReadFile(notFoundFilePath)
 			ctx.Data(
 				http.StatusNotFound,
@@ -241,8 +335,7 @@ func handleWebUIRedirect(ctx *gin.Context) {
 
 func handleWebUIAuth(ctx *gin.Context) {
 	requestPath := ctx.Param("requestPath")
-	db := authDB.Load()
-	user, _, err := GetUserGroups(ctx)
+	user, userId, groups, err := GetUserGroups(ctx)
 
 	// Skip auth check for static files other than html pages
 	if path.Ext(requestPath) != "" && path.Ext(requestPath) != ".html" {
@@ -250,9 +343,11 @@ func handleWebUIAuth(ctx *gin.Context) {
 		return
 	}
 
-	// Handle initialization. If db is nill, then redirect user to the initialization page
+	// Handle initialization.
+	// If the web UI is not yet initialized and no admin identities
+	// are pre-configured, redirect to the initialization page.
 	if strings.HasPrefix(requestPath, "/initialization") {
-		if db != nil { // Password initialized, redirect away from the init page
+		if shouldSkipActivationFlow() {
 			ctx.Redirect(http.StatusFound, "/view/")
 			ctx.Abort()
 			return
@@ -260,7 +355,7 @@ func handleWebUIAuth(ctx *gin.Context) {
 			ctx.Next()
 			return
 		}
-	} else if db == nil { // For all other paths, if the password is not initialized
+	} else if !shouldSkipActivationFlow() {
 		ctx.Redirect(http.StatusFound, "/view/initialization/code/")
 		ctx.Abort()
 		return
@@ -269,7 +364,7 @@ func handleWebUIAuth(ctx *gin.Context) {
 	// Redirect authenticated users from login pages
 	if strings.HasPrefix(requestPath, "/login") && err == nil && user != "" {
 		returnUrl := ctx.Query("returnURL")
-		if returnUrl == "" {
+		if !isSafeRedirectURL(returnUrl) {
 			returnUrl = "/view/"
 		}
 		ctx.Redirect(http.StatusFound, returnUrl)
@@ -277,57 +372,65 @@ func handleWebUIAuth(ctx *gin.Context) {
 		return
 	}
 
-	// For all routes other than /login and /initialization,
-	if !strings.HasPrefix(requestPath, "/login") {
-		// / -> ""
-		// /origin/ -> origin
-		// /registry/origin/edit/ -> registry/origin/edit
-		rootPage := strings.TrimPrefix(strings.TrimSuffix(requestPath, "/"), "/")
-		// If the page is a public page, pass the check
-		if slices.Contains(publicAccessPages, rootPage) {
+	// For all routes other than /login and /initialization
+	// / -> ""
+	// /origin/ -> origin
+	// /registry/origin/edit/ -> registry
+	rootPage := strings.Split(strings.TrimPrefix(requestPath, "/"), "/")[0]
+
+	// If the root is public, pass the check
+	if slices.Contains(publicAccessPages, rootPage) {
+		ctx.Next()
+		return
+	}
+
+	// If user is not logged in
+	if err != nil || user == "" {
+		// If director or registry server is up and user is at /view/
+		// then we allow them to choose the server without logging in
+		if (config.IsServerEnabled(server_structs.DirectorType) ||
+			config.IsServerEnabled(server_structs.RegistryType)) &&
+			rootPage == "" {
 			ctx.Next()
 			return
 		}
+	}
 
-		// If user is not logged in
-		if err != nil || user == "" {
-			// If director or registry server is up and user is at /view/
-			// then we allow them to choose the server without logging in
-			if (config.IsServerEnabled(server_structs.DirectorType) ||
-				config.IsServerEnabled(server_structs.RegistryType)) &&
-				rootPage == "" {
-				ctx.Next()
-				return
-			}
-			// For other pages, pass the check so that the frontend can handle it
+	// If rootPage requires admin privilege
+	if slices.Contains(adminAccessPages, rootPage) {
+		identity := UserIdentity{
+			Username: user,
+			ID:       userId,
+			Groups:   groups,
+			Sub:      ctx.GetString("OIDCSub"),
+		}
+		isAdmin, _ := CheckAdmin(identity)
+		if isAdmin {
+
+			// If user is admin, pass the check
 			ctx.Next()
 			return
-		}
+		} else {
 
-		// If rootPage requires admin privilege
-		if slices.Contains(adminAccessPages, rootPage) {
-			// If director or registry server is up and user is at /view/
-			// then we allow them to choose the server without being an admin
-			if (config.IsServerEnabled(server_structs.DirectorType) ||
-				config.IsServerEnabled(server_structs.RegistryType)) &&
-				rootPage == "" {
-				ctx.Next()
+			// If user is not admin, rewrite the request to 403 page
+			if err == nil && user != "" {
+
+				ctx.Redirect(http.StatusFound, "/view/403/")
+				ctx.Abort()
 				return
-			}
-			isAdmin, _ := CheckAdmin(user)
-			if isAdmin {
-				ctx.Next()
-				return
+
+				// If user is not logged in, redirect to login page
 			} else {
-				ctx.String(http.StatusForbidden, "You don't have the permission to view this page. If you think this is wrong, please contact your server admin.")
+
+				ctx.Redirect(http.StatusFound, "/view/login/?returnURL=/view"+url.QueryEscape(requestPath))
 				ctx.Abort()
 				return
 			}
-		} else {
-			// If the page does not require admin privilege
-			ctx.Next()
 		}
 	}
+
+	// If it made it this far, it doesn't need special handling
+	ctx.Next()
 }
 
 func handleWebUIResource(ctx *gin.Context) {
@@ -362,6 +465,194 @@ func handleWebUIResource(ctx *gin.Context) {
 	}
 }
 
+func createApiToken(ctx *gin.Context) {
+	authOption := token.AuthOption{
+		Sources: []token.TokenSource{token.Cookie},
+		Issuers: []token.TokenIssuer{token.LocalIssuer},
+		Scopes:  []token_scopes.TokenScope{token_scopes.WebUi_Access},
+	}
+
+	status, ok, err := token.Verify(ctx, authOption)
+	if !ok {
+		log.Warningf("Cannot verify token: %v", err)
+		ctx.JSON(status, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+	// marshall body into struct
+	var req CreateApiTokenReq
+	err = ctx.ShouldBindJSON(&req)
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    fmt.Sprintf("Invalid request body: %v", err),
+		})
+		return
+	}
+
+	// check if all of the fields in the request are valid
+	if req.Name == "" {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Name is required",
+		})
+		return
+	}
+	if len(req.Scopes) == 0 {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Scopes is required",
+		})
+		return
+	}
+
+	var expirationTime time.Time
+	if req.Expiration == "" || req.Expiration == "never" { // if expiration is not provided, set token to never expire
+		expirationTime = time.Time{}
+	} else {
+		expirationTime, err = time.Parse(time.RFC3339, req.Expiration)
+		if err != nil {
+			log.Warningf("Failed to parse expiration time: %v", err)
+			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    "Expiration time was not given in RFC3339 format",
+			})
+			return
+		}
+		expirationTime = expirationTime.UTC()
+	}
+	scopes := strings.Join(req.Scopes, ",")
+	// api_keys.created_by records the creator's User.ID. The key's persisted
+	// scopes are re-intersected against that user's current effective scopes,
+	// so the column is an authorization input.
+	_, userID, _, err := GetUserGroups(ctx)
+	if err != nil || userID == "" {
+		log.Warn("Failed to identify the calling user when creating an API key")
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "No user found when creating API key",
+		})
+		return
+	}
+	token, err := api_token.CreateApiKey(database.ServerDatabase, req.Name, userID, scopes, expirationTime)
+	if err != nil {
+		log.Warning("Failed to create API key: ", err)
+		var notGrantable *api_token.ScopesNotGrantableError
+		code := http.StatusInternalServerError
+		if errors.As(err, &notGrantable) {
+			code = http.StatusForbidden
+		}
+		ctx.JSON(code, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, gin.H{"token": token})
+}
+
+func deleteApiToken(ctx *gin.Context) {
+	authOption := token.AuthOption{
+		Sources: []token.TokenSource{token.Cookie},
+		Issuers: []token.TokenIssuer{token.LocalIssuer},
+		Scopes:  []token_scopes.TokenScope{token_scopes.WebUi_Access},
+	}
+	status, ok, err := token.Verify(ctx, authOption)
+	if !ok {
+		log.Warningf("Cannot verify token: %v", err)
+		ctx.JSON(status, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+	id := ctx.Param("id")
+	err = api_token.DeleteApiKey(database.ServerDatabase, id)
+	if err != nil {
+		log.Warning("Failed to delete API key: ", err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+		Status: server_structs.RespOK,
+		Msg:    "API key deleted",
+	})
+}
+
+func listApiTokens(ctx *gin.Context) {
+	authOption := token.AuthOption{
+		Sources: []token.TokenSource{token.Cookie},
+		Issuers: []token.TokenIssuer{token.LocalIssuer},
+		Scopes:  []token_scopes.TokenScope{token_scopes.WebUi_Access},
+	}
+	status, ok, err := token.Verify(ctx, authOption)
+	if !ok {
+		log.Warningf("Failed to verify WebUi Access Cookie: %v", err)
+		ctx.JSON(status, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+
+	apiKeys, err := api_token.ListApiKeys(database.ServerDatabase)
+	if err != nil {
+		log.Warning("Failed to list API keys: ", err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+
+	// created_by is a User.ID; resolve it so the listing can show
+	// a username. A key whose creator has been deleted — or one minted
+	// before the column existed — resolves to nothing: that key no
+	// longer carries any user-derived authority.
+	creatorIDs := make([]string, 0, len(apiKeys))
+	for _, apiKey := range apiKeys {
+		if apiKey.CreatedBy != "" {
+			creatorIDs = append(creatorIDs, apiKey.CreatedBy)
+		}
+	}
+	creatorCards, err := database.GetUserCards(database.ServerDatabase, creatorIDs)
+	if err != nil {
+		log.Warning("Failed to resolve API key creators: ", err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+
+	// Convert the API keys to the response format
+	apiKeysResponse := make([]server_structs.ApiKeyResponse, len(apiKeys))
+	for i, apiKey := range apiKeys {
+		createdBy := ""
+		if card, ok := creatorCards[apiKey.CreatedBy]; ok {
+			createdBy = card.Username
+		}
+		apiKeysResponse[i] = server_structs.ApiKeyResponse{
+			ID:          apiKey.ID,
+			Name:        apiKey.Name,
+			Scopes:      strings.Split(apiKey.Scopes, ","),
+			ExpiresAt:   apiKey.ExpiresAt,
+			CreatedAt:   apiKey.CreatedAt,
+			CreatedBy:   createdBy,
+			CreatedByID: apiKey.CreatedBy,
+		}
+	}
+
+	ctx.JSON(http.StatusOK, apiKeysResponse)
+}
+
 func configureWebResource(engine *gin.Engine) {
 
 	// Register the MIME type for .txt files
@@ -388,15 +679,257 @@ func configureWebResource(engine *gin.Engine) {
 	})
 }
 
-// Configure common endpoint available to all server web UI which are located at /api/v1.0/*
-func configureCommonEndpoints(engine *gin.Engine) error {
-	engine.GET("/api/v1.0/config", AuthHandler, AdminAuthHandler, getConfigValues)
-	engine.PATCH("/api/v1.0/config", AuthHandler, AdminAuthHandler, updateConfigValues)
-	engine.GET("/api/v1.0/servers", getEnabledServers)
-	// Health check endpoint for web engine
-	engine.GET("/api/v1.0/health", func(ctx *gin.Context) {
+// Configure common endpoint available to all server web UI
+func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
+
+	// Singleton routes
+	routerGroup.POST("/restart", AuthHandler, AdminAuthHandler, hotRestartServer)
+	routerGroup.GET("/servers", getEnabledServers)
+	routerGroup.GET("/federation", AuthHandler, HandleGetFederationInfo)
+
+	// TODO: Move this to the Origin or Cache specific API group
+	if config.ValidateServerType([]server_structs.ServerType{server_structs.OriginType, server_structs.CacheType}) {
+		routerGroup.GET("/server/localMetadata", AuthHandler, HandleGetServerLocalMetadata)
+		routerGroup.GET("/server/localMetadata/history", AuthHandler, AdminAuthHandler, HandleGetServerLocalMetadataHistory)
+	}
+
+	// Health check endpoint for web routerGroup
+	routerGroup.GET("/health", func(ctx *gin.Context) {
 		ctx.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("Web Engine Running. Time: %s", time.Now().String())})
 	})
+
+	// Version endpoint
+	routerGroup.GET("/version", getVersionHandler)
+
+	// Config management endpoints
+	configAPIGroup := routerGroup.Group("/config", AuthHandler, AdminAuthHandler)
+	{
+		configAPIGroup.GET("", getConfigValues)
+		configAPIGroup.PATCH("", updateConfigValues)
+	}
+
+	// Token management endpoints
+	tokenAPIGroup := routerGroup.Group("/tokens", AuthHandler, AdminAuthHandler)
+	{
+		tokenAPIGroup.POST("", createApiToken)
+		tokenAPIGroup.DELETE("/:id", deleteApiToken)
+		tokenAPIGroup.GET("", listApiTokens)
+	}
+
+	// Logging level management API
+	loggingAPI := routerGroup.Group("/logging", AuthHandler, AdminAuthHandler)
+	{
+		loggingAPI.POST("/level", HandleSetLogLevel)
+		loggingAPI.GET("/level", HandleGetLogLevel)
+		loggingAPI.DELETE("/level/:changeId", HandleDeleteLogLevel)
+	}
+
+	// In-memory log buffer viewer/download API. Gated by the dedicated
+	// pelican.log_read scope so a triage user can be granted read-only access
+	// without also picking up admin privileges (or vice versa -- an admin
+	// keeps access via CheckAdmin inside LogReadAuthHandler).
+	//
+	// The public surface is intentionally two endpoints: tail (with an
+	// opaque cursor) and download. Internal structure (batches, LZ4
+	// compression, pending buffer) is not part of the API contract.
+	logBufferAPI := routerGroup.Group("/logs", AuthHandler, LogReadAuthHandler)
+	{
+		logBufferAPI.GET("/tail", HandleLogTail)
+		logBufferAPI.GET("/download", HandleLogTailDownload)
+	}
+
+	downtimeAPI := routerGroup.Group("/downtime")
+	{
+		downtimeAPI.POST("", DowntimeAuthHandler, HandleCreateDowntime)
+		downtimeAPI.POST("/:uuid", DowntimeAuthHandler, HandleCreateDowntime)
+		downtimeAPI.GET("", HandleGetDowntime)
+		downtimeAPI.GET("/:uuid", HandleGetDowntimeByUUID)
+		downtimeAPI.PUT("/:uuid", DowntimeAuthHandler, HandleUpdateDowntime)
+		downtimeAPI.DELETE("/:uuid", DowntimeAuthHandler, HandleDeleteDowntime)
+	}
+
+	// /groups/* is authenticated; per-route authorization (system admin,
+	// group owner, group admin, or group member) is enforced inside each
+	// handler via database.CanSeeGroup / CanManageGroup. Listing is scoped
+	// to the caller (admin sees all, others see only groups they belong to).
+	//
+	// RequireAUPCompliance gates the surface so callers who haven't yet
+	// signed the configured AUP get a structured 403 instead of being
+	// allowed to manage groups. The frontend consumes the 403 body's
+	// `requires_aup` flag and routes the user to /aup-acceptance/.
+	groupRouterGroup := routerGroup.Group("/groups", AuthHandler, RequireAUPCompliance)
+	{
+		groupRouterGroup.GET("", handleListGroups)
+		groupRouterGroup.POST("", handleCreateGroup)
+		groupRouterGroup.GET("/:id", handleGetGroup)
+		groupRouterGroup.PATCH("/:id", handleUpdateGroup)
+		groupRouterGroup.DELETE("/:id", handleDeleteGroup)
+		groupRouterGroup.PUT("/:id/ownership", handleUpdateGroupOwnership)
+		groupRouterGroup.GET("/:id/members", handleListGroupMembers)
+		groupRouterGroup.POST("/:id/members", handleAddGroupMember)
+		groupRouterGroup.DELETE("/:id/members/:userId", handleRemoveGroupMember)
+		groupRouterGroup.GET("/:id/invites", handleListGroupInviteLinks)
+		groupRouterGroup.POST("/:id/invites", handleCreateGroupInviteLink)
+		groupRouterGroup.DELETE("/:id/invites/:linkId", handleRevokeGroupInviteLink)
+		// Group-level scope grants. Listing is open to anyone who can
+		// see the group; granting/revoking is system-admin-only because
+		// pinning Server_Admin to a group transitively elevates
+		// every member of it.
+		groupRouterGroup.GET("/:id/scopes", handleListGroupScopes)
+		groupRouterGroup.POST("/:id/scopes", AdminAuthHandler, handleGrantGroupScope)
+		groupRouterGroup.DELETE("/:id/scopes/:scope", AdminAuthHandler, handleRevokeGroupScope)
+	}
+
+	// Group-invite redeem joins the caller's existing user to a group.
+	// We DO require AUP compliance here: an unsigned user cannot
+	// be conscripted into a group as a side effect of redeeming a
+	// link — they have to sign first and try again.
+	routerGroup.POST("/invites/redeem", AuthHandler, RequireAUPCompliance, handleRedeemGroupInviteLink)
+	// Password-set invite redemption is intentionally unauthenticated:
+	// possession of the (single-use, time-bounded) token IS the
+	// credential, so admins never have to know the user's password.
+	routerGroup.POST("/invites/redeem/password", handleRedeemPasswordInvite)
+	// Ownership-transfer redemption — separate from /redeem so the
+	// authenticated-but-no-AUP-required posture is unambiguous: the
+	// redeemer is asserting "yes, transfer this collection to me",
+	// which doesn't itself require AUP acceptance (collection ownership
+	// doesn't grant management-policy authority — those gates run on
+	// the API surface itself, not on the act of being an owner).
+	routerGroup.POST("/invites/redeem/collection-ownership", AuthHandler, handleRedeemCollectionOwnershipInvite)
+	// Same posture for registry-registration ownership transfers.
+	routerGroup.POST("/invites/redeem/registration-ownership", AuthHandler, handleRedeemRegistrationOwnershipInvite)
+	// Public-info probe so the redemption UI can render the right form
+	// without consuming the link.
+	routerGroup.GET("/invites/info", handleGetInviteInfo)
+	// User-onboarding invite link (no group; requires user admin privileges).
+	// User-admin actions touch policy state, so the AUP must be signed.
+	// Gated by UserAdminAuthHandler so a holder of server.user_admin (not
+	// just server.admin) can mint onboarding links.
+	routerGroup.POST("/invites/onboarding", AuthHandler, RequireAUPCompliance, UserAdminAuthHandler, handleCreateUserOnboardingInvite)
+
+	// AUP endpoint (public read, no auth required). The bare /aup path
+	// always serves the *currently active* policy. /aup/:version is the
+	// versioned variant: callers asserting a specific version (e.g. an
+	// auditor recording exactly which text they accepted) can use it.
+	// Pelican only retains the active version on the server itself, so a
+	// versioned URL works only when the requested hash matches what's
+	// configured right now; older versions return 404 with a hint to
+	// look at Server.AUPCanonicalURL for an external archive.
+	routerGroup.GET("/aup", handleGetAUP)
+	routerGroup.GET("/aup/:version", handleGetAUP)
+	// PUT /aup is the admin-only edit surface, GET /aup/versions is
+	// the history view. Both are admin-walled (system admins; not
+	// user admins, since the AUP is server-policy and applies to
+	// every user including admins). RequireAUPCompliance is NOT
+	// applied here: an admin who hasn't yet signed the current
+	// policy must still be able to edit it (otherwise a freshly
+	// rotated AUP could lock its own author out).
+	aupAdminGroup := routerGroup.Group("/aup", AuthHandler, AdminAuthHandler)
+	{
+		aupAdminGroup.PUT("", handleUpdateAUP)
+		aupAdminGroup.GET("/versions", handleListAUPVersions)
+	}
+
+	// /users/* is gated by UserAdminAuthHandler — accepts holders of either
+	// server.admin OR server.user_admin. Per-target guards inside the
+	// handlers (MustTreatAsSystemAdmin) prevent a user-admin from acting on a
+	// system-admin account. Self-service for ordinary users lives under
+	// /me/* (see below). Even admins must be AUP-compliant.
+	//
+	// Two sub-routes are walled tighter (AdminAuthHandler — system admin
+	// only): granting/revoking a scope and adding/removing a linked OIDC
+	// identity. Both are elevation paths: a user-admin who could grant a
+	// scope to themselves would self-elevate, and one who could link an
+	// arbitrary OIDC sub to a system admin's account would hand admin
+	// access to whoever holds that sub.
+	userRouterGroup := routerGroup.Group("/users", AuthHandler, RequireAUPCompliance, UserAdminAuthHandler)
+	{
+		userRouterGroup.GET("", handleListUsers)
+		userRouterGroup.POST("", handleAddUser)
+		userRouterGroup.GET("/:id", handleGetUser)
+		userRouterGroup.PATCH("/:id", handleUpdateUser)
+		userRouterGroup.DELETE("/:id", handleDeleteUser)
+		// No PUT /:id/password here on purpose: admins must never know
+		// a user's password. To onboard a local-password account, mint
+		// a password-set invite and hand it to the user.
+		userRouterGroup.POST("/:id/password-invite", handleCreatePasswordInvite)
+		userRouterGroup.GET("/:id/password-invites", handleListPasswordInvites)
+		// DELETE /:id/password is the *clear* path — admins can disable
+		// local-password login on a compromised account without ever
+		// learning what the password was.
+		userRouterGroup.DELETE("/:id/password", handleClearUserPassword)
+		userRouterGroup.PUT("/:id/status", handleUpdateUserStatus)
+		userRouterGroup.POST("/:id/aup", handleRecordAUPAgreement)
+		// Admin tooling for forcing a single user back through the AUP
+		// workflow (without rotating the policy itself, which would
+		// re-prompt every user on the server).
+		userRouterGroup.DELETE("/:id/aup", handleClearAUPAgreement)
+		// First-class scope grants per docs/user-group-design.md.
+		// Only direct user_scopes rows live here; the full effective set
+		// (which folds in group memberships and config) is read via
+		// GET /me/scopes for self or computed inline by Check* helpers.
+		// Listing is open to user-admins, but mutating (grant/revoke)
+		// is system-admin-only — granting yourself a scope is exactly
+		// the elevation we're guarding against.
+		userRouterGroup.GET("/:id/scopes", handleListUserScopes)
+		userRouterGroup.POST("/:id/scopes", AdminAuthHandler, handleGrantUserScope)
+		userRouterGroup.DELETE("/:id/scopes/:scope", AdminAuthHandler, handleRevokeUserScope)
+		// Linked-identity management is system-admin-only: a user-admin
+		// who could attach an arbitrary OIDC sub to another account
+		// (especially a system admin's) would hand admin access to
+		// whoever owns that sub at the IdP.
+		userRouterGroup.GET("/:id/identities", handleListUserIdentities)
+		userRouterGroup.POST("/:id/identities", AdminAuthHandler, handleAddUserIdentity)
+		userRouterGroup.DELETE("/:id/identities/:identityId", AdminAuthHandler, handleDeleteUserIdentity)
+	}
+
+	// Self-service endpoints for any authenticated user. These never accept a
+	// :id; the target is always the caller. See web_ui/me.go.
+	//
+	// /me itself splits into two route groups: a small AUP-exempt one (read
+	// self, sign AUP) so a user who hasn't yet signed can complete the
+	// signing flow, and the rest gated by RequireAUPCompliance like every
+	// other action surface.
+	meExemptGroup := routerGroup.Group("/me", AuthHandler)
+	{
+		meExemptGroup.GET("", handleGetMe)
+		// POST /me/aup is the signing endpoint itself — it MUST work for
+		// callers who haven't yet signed, otherwise they'd be locked out
+		// of the only way to comply.
+		meExemptGroup.POST("/aup", handleRecordMyAUPAgreement)
+	}
+	meRouterGroup := routerGroup.Group("/me", AuthHandler, RequireAUPCompliance)
+	{
+		meRouterGroup.PATCH("", handleUpdateMe)
+		// /me/password is "manage what's already set". The handlers
+		// refuse to operate on an account with no password, so an
+		// OIDC-only user can't quietly grow a local password that
+		// would outlive the IdP relationship — the only way to
+		// *create* one is admin-issued password-invite redemption
+		// (see /invites/redeem/password). PUT is rotate (current +
+		// new); DELETE is clear (turns off local-password login).
+		meRouterGroup.PUT("/password", handleUpdateMyPassword)
+		meRouterGroup.DELETE("/password", handleClearMyPassword)
+		meRouterGroup.GET("/groups", handleListMyGroups)
+		meRouterGroup.DELETE("/groups/:id", handleLeaveMyGroup)
+		// Self-service identity management. Read returns the caller's
+		// secondary identities (the primary one is on the User row,
+		// already exposed via GET /me). Delete unlinks a secondary
+		// only — the primary identity is admin-managed.
+		meRouterGroup.GET("/identities", handleListMyIdentities)
+		meRouterGroup.DELETE("/identities/:id", handleUnlinkMyIdentity)
+		// Self-service: read the caller's effective scopes. Useful so
+		// the UI can hide management surfaces the caller can't use
+		// without each component fetching ALL of /users/:id/scopes.
+		meRouterGroup.GET("/scopes", handleGetMyScopes)
+	}
+
+	// Public catalog of user-grantable scopes — drives the management
+	// UI's scope picker. Authentication isn't required (knowing the
+	// scope catalog leaks nothing); placing it under AuthHandler keeps
+	// it simple though.
+	routerGroup.GET("/scopes", AuthHandler, handleListScopeCatalog)
+
 	return nil
 }
 
@@ -448,17 +981,55 @@ func configureMetrics(engine *gin.Engine) error {
 	prometheusMonitor.ReqCntURLLabelMappingFn = mapPrometheusPath
 	prometheusMonitor.Use(engine)
 
-	engine.GET("/api/v1.0/metrics/health", AuthHandler, AdminAuthHandler, func(ctx *gin.Context) {
+	// Health check endpoint for metrics
+	healthFunc := func(ctx *gin.Context) {
 		healthStatus := metrics.GetHealthStatus()
 		ctx.JSON(http.StatusOK, healthStatus)
-	})
+	}
+	if param.Server_HealthMonitoringPublic.GetBool() {
+		engine.GET("/api/v1.0/metrics/health", healthFunc)
+	} else {
+		engine.GET("/api/v1.0/metrics/health", AuthHandler, AdminAuthHandler, healthFunc)
+	}
 	return nil
+}
+
+// hasConfiguredAdmins reports whether at least one admin identity
+// is configured via Server.UIAdminUsers or Server.AdminGroups.
+// The result is computed once and cached: admin configuration is a
+// startup-time decision, and caching prevents live Viper state from
+// affecting the activation-flow gate mid-run.
+var (
+	configuredAdminsOnce sync.Once
+	configuredAdminsVal  bool
+)
+
+func hasConfiguredAdmins() bool {
+	configuredAdminsOnce.Do(func() {
+		configuredAdminsVal = len(param.Server_UIAdminUsers.GetStringSlice()) > 0 ||
+			len(param.Server_AdminGroups.GetStringSlice()) > 0
+	})
+	return configuredAdminsVal
+}
+
+// shouldSkipActivationFlow reports whether the one-time activation-code
+// flow should be skipped. It returns true if the htpasswd file has been
+// bootstrapped or if at least one admin identity has been configured
+// (meaning an admin can log in without completing the activation flow).
+func shouldSkipActivationFlow() bool {
+	return authDB.Load() != nil || hasConfiguredAdmins()
 }
 
 // Send the one-time code for initial web UI login to stdout and periodically
 // re-generate one-time code if user hasn't finished setup
 func waitUntilLogin(ctx context.Context) error {
-	if authDB.Load() != nil {
+	activationFile := param.Server_UIActivationCodeFile.GetString()
+
+	if shouldSkipActivationFlow() {
+		// Remove any stale activation file left from a previous run.
+		if activationFile != "" {
+			_ = os.Remove(activationFile)
+		}
 		return nil
 	}
 	sigs := make(chan os.Signal, 1)
@@ -471,16 +1042,22 @@ func waitUntilLogin(ctx context.Context) error {
 		isTTY = true
 		fmt.Printf("\n\n\n\n")
 	}
-	activationFile := param.Server_UIActivationCodeFile.GetString()
 
 	defer func() {
-		if err := os.Remove(activationFile); err != nil {
-			log.Warningf("Failed to remove activation code file (%v): %v\n", activationFile, err)
+		if activationFile != "" {
+			if err := os.Remove(activationFile); err != nil {
+				log.Warningf("Failed to remove activation code file (%v): %v\n", activationFile, err)
+			}
 		}
 	}()
 	for {
 		previousCode.Store(currentCode.Load())
-		newCode := fmt.Sprintf("%06v", rand.Intn(1000000))
+		randVal, err := rand.Int(rand.Reader, big.NewInt(1000000))
+		if err != nil {
+			log.Errorf("Failed to generate secure activation code: %v", err)
+			continue
+		}
+		newCode := fmt.Sprintf("%06v", randVal.Int64())
 		currentCode.Store(&newCode)
 		newCodeWithNewline := fmt.Sprintf("%v\n", newCode)
 		if err := os.WriteFile(activationFile, []byte(newCodeWithNewline), 0600); err != nil {
@@ -508,7 +1085,7 @@ func waitUntilLogin(ctx context.Context) error {
 			default:
 				time.Sleep(100 * time.Millisecond)
 			}
-			if authDB.Load() != nil {
+			if shouldSkipActivationFlow() {
 				return nil
 			}
 		}
@@ -520,7 +1097,25 @@ func waitUntilLogin(ctx context.Context) error {
 //
 // You need to mount the static resources for UI in a separate function
 func ConfigureServerWebAPI(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group) error {
-	if err := configureCommonEndpoints(engine); err != nil {
+	// Call out admin-list entries that can never match a username (e.g. CILogon
+	// OIDC subjects in Server.UIAdminUsers carried over from pre-v7.27 configs).
+	warnNonUsernameAdminEntries()
+
+	// start the cache for verified API keys
+	egrp.Go(func() error {
+		api_token.VerifiedKeysCache.Start()
+		return nil
+	})
+
+	// Wait on the context to stop the cache
+	egrp.Go(func() error {
+		<-ctx.Done()
+		api_token.VerifiedKeysCache.Stop()
+		return nil
+	})
+
+	commonAPIGroup := engine.Group("/api/v1.0", ReadOnlyMiddleware)
+	if err := registerCommonEndpoints(commonAPIGroup); err != nil {
 		return err
 	}
 
@@ -532,10 +1127,13 @@ func ConfigureServerWebAPI(ctx context.Context, engine *gin.Engine, egrp *errgro
 	if err := configureMetrics(engine); err != nil {
 		return err
 	}
+
+	authGroup := engine.Group("/api/v1.0/auth")
+	if err := RegisterAuthEndpoints(ctx, authGroup, egrp); err != nil {
+		return err
+	}
+
 	if param.Server_EnableUI.GetBool() {
-		if err := configureAuthEndpoints(ctx, engine, egrp); err != nil {
-			return err
-		}
 		configureWebResource(engine)
 	}
 
@@ -563,6 +1161,32 @@ func GetEngine() (*gin.Engine, error) {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	engine.Use(gin.Recovery())
+	engine.Use(rejectInvalidPathMiddleware)
+
+	// Configure trusted proxies for accurate client IP detection.
+	// By default, trust no proxies so ctx.ClientIP() returns the
+	// network-level remote address and cannot be spoofed via
+	// X-Forwarded-For headers.
+	trustedProxies := param.Server_TrustedProxies.GetStringSlice()
+	if len(trustedProxies) > 0 {
+		// Expand wildcard "*" to trust all IPv4 and IPv6 addresses.
+		expanded := make([]string, 0, len(trustedProxies))
+		for _, entry := range trustedProxies {
+			if entry == "*" {
+				expanded = append(expanded, "0.0.0.0/0", "::/0")
+			} else {
+				expanded = append(expanded, entry)
+			}
+		}
+		if err := engine.SetTrustedProxies(expanded); err != nil {
+			return nil, errors.Wrap(err, "failed to set trusted proxies")
+		}
+	} else {
+		if err := engine.SetTrustedProxies(nil); err != nil {
+			return nil, errors.Wrap(err, "failed to disable trusted proxies")
+		}
+	}
+
 	webLogger := log.WithFields(log.Fields{"daemon": "gin"})
 	engine.Use(func(ctx *gin.Context) {
 		startTime := time.Now()
@@ -578,6 +1202,7 @@ func GetEngine() (*gin.Engine, error) {
 		).Info("Served Request")
 	})
 	engine.HandleMethodNotAllowed = true
+
 	return engine, nil
 }
 
@@ -619,7 +1244,7 @@ func RunEngineRoutineWithListener(ctx context.Context, engine *gin.Engine, egrp 
 // This was split out from RunEngine to allow unit tests to provide a Unix domain socket'
 // as a listener.
 func runEngineWithListener(ctx context.Context, ln net.Listener, engine *gin.Engine, egrp *errgroup.Group) error {
-	certFile := param.Server_TLSCertificate.GetString()
+	certFile := param.Server_TLSCertificateChain.GetString()
 	keyFile := param.Server_TLSKey.GetString()
 
 	port := param.Server_WebPort.GetInt()
@@ -635,7 +1260,7 @@ func runEngineWithListener(ctx context.Context, ln net.Listener, engine *gin.Eng
 
 	server_utils.LaunchWatcherMaintenance(
 		ctx,
-		[]string{filepath.Dir(param.Server_TLSCertificate.GetString())},
+		[]string{filepath.Dir(param.Server_TLSCertificateChain.GetString())},
 		"server TLS maintenance",
 		2*time.Minute,
 		func(notifyEvent bool) error {
@@ -658,10 +1283,20 @@ func runEngineWithListener(ctx context.Context, ln net.Listener, engine *gin.Eng
 	config := &tls.Config{
 		GetCertificate: getCert,
 	}
+	// WriterLevel spins up a background scanner goroutine backed by an os.Pipe;
+	// keep a handle so it can be closed on shutdown, otherwise every web-engine
+	// launch leaks the goroutine and the pipe's file descriptors.
+	warnWriter := log.StandardLogger().WriterLevel(log.WarnLevel)
+	logWriter := builtin_log.New(
+		warnWriter,
+		"",
+		0,
+	)
 	server := &http.Server{
 		Addr:      addr,
 		Handler:   engine.Handler(),
 		TLSConfig: config,
+		ErrorLog:  logWriter,
 	}
 	log.Debugln("Starting web engine at address", addr)
 
@@ -671,11 +1306,14 @@ func runEngineWithListener(ctx context.Context, ln net.Listener, engine *gin.Eng
 		<-ctx.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		// Stop the ErrorLog's WriterLevel scanner goroutine and release its pipe.
+		defer warnWriter.Close()
 		err = server.Shutdown(ctx)
-		if err != nil {
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			log.Errorln("Failed to shutdown server:", err)
+			return err
 		}
-		return err
+		return nil
 	})
 
 	if err := server.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {

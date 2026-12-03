@@ -31,12 +31,13 @@ import (
 
 	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 var (
@@ -47,6 +48,8 @@ var (
 )
 
 func TestConsolidateDupServerAd(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
 	t.Run("union-capabilities", func(t *testing.T) {
 		existingAd := server_structs.ServerAd{Caps: server_structs.Capabilities{Writes: false}}
 		newAd := server_structs.ServerAd{Caps: server_structs.Capabilities{Writes: true}}
@@ -72,7 +75,6 @@ func TestConsolidateDupServerAd(t *testing.T) {
 
 	t.Run("take-existing-one-for-non-cap-fields", func(t *testing.T) {
 		existingAd := server_structs.ServerAd{
-			Name:         "fool",
 			AuthURL:      url.URL{Host: "example.org"},
 			BrokerURL:    url.URL{Host: "example.org"},
 			URL:          url.URL{Host: "example.org"},
@@ -80,8 +82,8 @@ func TestConsolidateDupServerAd(t *testing.T) {
 			Type:         server_structs.OriginType.String(),
 			FromTopology: true,
 		}
+		existingAd.Initialize("fool")
 		newAd := server_structs.ServerAd{
-			Name:         "bar",
 			AuthURL:      url.URL{Host: "diff.org"},
 			BrokerURL:    url.URL{Host: "diff.org"},
 			URL:          url.URL{Host: "example.org"},
@@ -89,6 +91,7 @@ func TestConsolidateDupServerAd(t *testing.T) {
 			Type:         server_structs.OriginType.String(),
 			FromTopology: false,
 		}
+		newAd.Initialize("bar")
 		get := consolidateDupServerAd(newAd, existingAd)
 		assert.Equal(t, get.AuthURL, existingAd.AuthURL)
 		assert.Equal(t, get.BrokerURL, existingAd.BrokerURL)
@@ -100,6 +103,7 @@ func TestConsolidateDupServerAd(t *testing.T) {
 }
 
 func TestParseServerAdFromTopology(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 
 	server := server_structs.TopoServer{
 		Endpoint:     "http://my-endpoint.com",
@@ -162,8 +166,12 @@ func TestParseServerAdFromTopology(t *testing.T) {
 
 	t.Run("test-invalid-url", func(t *testing.T) {
 		// Capture logs
+		originalHooks := logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
 		hook := logrustest.NewLocal(logrus.StandardLogger())
-		defer hook.Reset()
+		defer func() {
+			hook.Reset()
+			logrus.StandardLogger().ReplaceHooks(originalHooks)
+		}()
 
 		server.Endpoint = "http://a server "
 		server.AuthEndpoint = "https://a different server "
@@ -196,6 +204,8 @@ func multiExportsTopoJSONHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestAdvertiseOSDF(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
 	t.Run("mock-topology-parse-correctly", func(t *testing.T) {
 		server_utils.ResetTestState()
 		serverAds.DeleteAll()
@@ -206,7 +216,7 @@ func TestAdvertiseOSDF(t *testing.T) {
 
 		topoServer := httptest.NewServer(http.HandlerFunc(mockTopoJSONHandler))
 		defer topoServer.Close()
-		viper.Set("Federation.TopologyNamespaceUrl", topoServer.URL)
+		require.NoError(t, param.Federation_TopologyNamespaceUrl.Set(topoServer.URL))
 
 		err := AdvertiseOSDF(context.Background())
 		require.NoError(t, err)
@@ -224,26 +234,45 @@ func TestAdvertiseOSDF(t *testing.T) {
 		assert.True(t, foundServer.NamespaceAds[0].FromTopology)
 
 		// Test a few values. If they're correct, it indicates the whole process likely succeeded
-		nsAd, oAds, cAds := getAdsForPath("/my/server/path/to/file")
-		assert.Equal(t, "/my/server", nsAd.Path)
-		assert.Equal(t, uint(3), nsAd.Generation[0].MaxScopeDepth)
-		assert.Equal(t, "https://origin1-auth-endpoint.com", oAds[0].AuthURL.String())
-		assert.Equal(t, "https://cache2.com", cAds[0].URL.String())
-		// Check that various capabilities have survived until this point. Because these are from topology,
-		// origin and namespace caps should be the same
-		assert.True(t, oAds[0].Caps.Writes)
-		assert.True(t, oAds[0].Caps.Listings)
-		assert.False(t, oAds[0].Caps.PublicReads)
-		assert.True(t, nsAd.Caps.Writes)
-		assert.True(t, nsAd.Caps.Listings)
-		assert.False(t, nsAd.Caps.PublicReads)
-		assert.True(t, nsAd.Caps.Listings)
+		// nsAd, oAds, cAds := getAdsForPath("/my/server/path/to/file")
+		oAds, cAds := getAdsForPath("/my/server/path/to/file")
+		for idx, ad := range oAds {
+			assert.Equal(t, "/my/server", ad.NamespaceAd.Path)
+			assert.Equal(t, uint(3), ad.NamespaceAd.Generation[0].MaxScopeDepth)
+			if idx == 0 {
+				assert.Equal(t, "https://origin1-auth-endpoint.com", ad.ServerAd.AuthURL.String())
 
-		nsAd, oAds, cAds = getAdsForPath("/my/server/2/path/to/file")
-		assert.Equal(t, "/my/server/2", nsAd.Path)
-		assert.True(t, nsAd.Caps.PublicReads)
-		assert.Equal(t, "https://origin2-auth-endpoint.com", oAds[0].AuthURL.String())
-		assert.Equal(t, "http://cache-endpoint.com", cAds[0].URL.String())
+				assert.True(t, ad.ServerAd.Caps.Writes)
+				assert.True(t, ad.ServerAd.Caps.Listings)
+				assert.False(t, ad.ServerAd.Caps.PublicReads)
+				assert.True(t, ad.NamespaceAd.Caps.Writes)
+				assert.True(t, ad.NamespaceAd.Caps.Listings)
+				assert.False(t, ad.NamespaceAd.Caps.PublicReads)
+				assert.True(t, ad.NamespaceAd.Caps.Listings)
+			}
+		}
+
+		for idx, ad := range cAds {
+			assert.Equal(t, "/my/server", ad.NamespaceAd.Path)
+
+			if idx == 0 {
+				assert.Equal(t, "http://cache2.com", ad.ServerAd.URL.String())
+			}
+		}
+
+		oAds, cAds = getAdsForPath("/my/server/2/path/to/file")
+		for idx, ad := range oAds {
+			assert.Equal(t, "/my/server/2", ad.NamespaceAd.Path)
+			if idx == 0 {
+				assert.Equal(t, "https://origin2-auth-endpoint.com", ad.ServerAd.AuthURL.String())
+			}
+		}
+		for idx, ad := range cAds {
+			assert.Equal(t, "/my/server/2", ad.NamespaceAd.Path)
+			if idx == 0 {
+				assert.Equal(t, "http://cache-endpoint.com", ad.ServerAd.URL.String())
+			}
+		}
 	})
 
 	t.Run("multiple-ns-single-origin", func(t *testing.T) {
@@ -256,7 +285,7 @@ func TestAdvertiseOSDF(t *testing.T) {
 
 		topoServer := httptest.NewServer(http.HandlerFunc(multiExportsTopoJSONHandler))
 		defer topoServer.Close()
-		viper.Set("Federation.TopologyNamespaceUrl", topoServer.URL)
+		require.NoError(t, param.Federation_TopologyNamespaceUrl.Set(topoServer.URL))
 
 		err := AdvertiseOSDF(context.Background())
 		require.NoError(t, err)
@@ -284,7 +313,7 @@ func TestAdvertiseOSDF(t *testing.T) {
 
 		topoServer := httptest.NewServer(http.HandlerFunc(multiExportsTopoJSONHandler))
 		defer topoServer.Close()
-		viper.Set("Federation.TopologyNamespaceUrl", topoServer.URL)
+		require.NoError(t, param.Federation_TopologyNamespaceUrl.Set(topoServer.URL))
 
 		err := AdvertiseOSDF(context.Background())
 		require.NoError(t, err)
@@ -297,13 +326,65 @@ func TestAdvertiseOSDF(t *testing.T) {
 		assert.Equal(t, server_structs.CacheType.String(), foundAd.Type)
 		assert.Len(t, foundAd.NamespaceAds, 2)
 	})
+
+	t.Run("disable-caches-from-topology", func(t *testing.T) {
+		server_utils.ResetTestState()
+		serverAds.DeleteAll()
+		defer func() {
+			server_utils.ResetTestState()
+			serverAds.DeleteAll()
+		}()
+
+		require.NoError(t, param.Topology_DisableCaches.Set(true))
+		topoServer := httptest.NewServer(http.HandlerFunc(mockTopoJSONHandler))
+		defer topoServer.Close()
+		require.NoError(t, param.Federation_TopologyNamespaceUrl.Set(topoServer.URL))
+
+		err := AdvertiseOSDF(context.Background())
+		require.NoError(t, err)
+
+		// Test a few values. If they're correct, it indicates the whole process likely succeeded
+		oAds, cAds := getAdsForPath("/my/server/path/to/file")
+		assert.Len(t, cAds, 0)
+		assert.Len(t, oAds, 1)
+
+		oAds, cAds = getAdsForPath("/my/server/2/path/to/file")
+		assert.Len(t, cAds, 0)
+		assert.Len(t, oAds, 1)
+	})
+
+	t.Run("disable-origins-from-topology", func(t *testing.T) {
+		server_utils.ResetTestState()
+		serverAds.DeleteAll()
+		defer func() {
+			server_utils.ResetTestState()
+			serverAds.DeleteAll()
+		}()
+
+		require.NoError(t, param.Topology_DisableOrigins.Set(true))
+		topoServer := httptest.NewServer(http.HandlerFunc(mockTopoJSONHandler))
+		defer topoServer.Close()
+		require.NoError(t, param.Federation_TopologyNamespaceUrl.Set(topoServer.URL))
+
+		err := AdvertiseOSDF(context.Background())
+		require.NoError(t, err)
+
+		// Test a few values. If they're correct, it indicates the whole process likely succeeded
+		oAds, cAds := getAdsForPath("/my/server/path/to/file")
+		assert.Len(t, cAds, 7)
+		assert.Len(t, oAds, 0)
+
+		oAds, cAds = getAdsForPath("/my/server/2/path/to/file")
+		assert.Len(t, cAds, 1)
+		assert.Len(t, oAds, 0)
+	})
 }
 
 func mockTopoDowntimeXMLHandler(w http.ResponseWriter, r *http.Request) {
 	downtimeInfo := server_structs.TopoCurrentDowntimes{
 		Downtimes: []server_structs.TopoServerDowntime{
 			{
-				// Current time falls in start-end window. SHould be filtered
+				// Current time falls in start-end window. Should be filtered
 				ResourceName: "BOISE_INTERNET2_OSDF_CACHE",
 				ResourceFQDN: "dtn-pas.bois.nrp.internet2.edu",
 				StartTime:    time.Now().Add(-24 * time.Hour).Format("Jan 2, 2006 03:04 PM MST"),
@@ -347,6 +428,18 @@ func mockTopoDowntimeXMLHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestUpdateDowntimeFromTopology(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	server_utils.ResetTestState()
+	serverAds.DeleteAll()
+	defer func() {
+		server_utils.ResetTestState()
+		serverAds.DeleteAll()
+		filteredServersMutex.Lock()
+		defer filteredServersMutex.Unlock()
+		filteredServers = map[string]filterType{}
+	}()
+
 	// Create a buffer to capture log output
 	var logBuffer bytes.Buffer
 	originalOutput := logrus.StandardLogger().Out
@@ -359,7 +452,7 @@ func TestUpdateDowntimeFromTopology(t *testing.T) {
 	t.Cleanup(func() {
 		server.Close()
 	})
-	viper.Set("Federation.TopologyDowntimeUrl", server.URL)
+	require.NoError(t, param.Federation_TopologyDowntimeUrl.Set(server.URL))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(func() {
@@ -380,4 +473,66 @@ func TestUpdateDowntimeFromTopology(t *testing.T) {
 	assert.False(t, keyExists, "DENVER_INTERNET2_OSDF_CACHE should not be in filteredServers")
 	_, keyExists = filteredServers["HOW_MUCH_CASH_COULD_A_STASHCACHE_STASH"]
 	assert.False(t, keyExists, "HOW_MUCH_CASH_COULD_A_STASHCACHE_STASH should not be in filteredServers")
+}
+
+func TestDisableTopologyDowntime(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	t.Run("disable-topology-downtime", func(t *testing.T) {
+		server_utils.ResetTestState()
+		serverAds.DeleteAll()
+		require.NoError(t, param.Topology_DisableDowntime.Set(true))
+		defer func() {
+			server_utils.ResetTestState()
+			serverAds.DeleteAll()
+			filteredServersMutex.Lock()
+			defer filteredServersMutex.Unlock()
+			filteredServers = map[string]filterType{}
+		}()
+
+		assert.Len(t, filteredServers, 0)
+		topoServer := httptest.NewServer(http.HandlerFunc(mockTopoJSONHandler))
+		defer topoServer.Close()
+		require.NoError(t, param.Federation_TopologyNamespaceUrl.Set(topoServer.URL))
+
+		downtimeServer := httptest.NewServer(http.HandlerFunc(mockTopoDowntimeXMLHandler))
+		t.Cleanup(func() {
+			downtimeServer.Close()
+		})
+		require.NoError(t, param.Federation_TopologyDowntimeUrl.Set(downtimeServer.URL))
+
+		err := AdvertiseOSDF(context.Background())
+		require.NoError(t, err)
+
+		assert.Len(t, filteredServers, 0)
+	})
+
+	t.Run("enable-topology-downtime", func(t *testing.T) {
+		server_utils.ResetTestState()
+		serverAds.DeleteAll()
+		require.NoError(t, param.Topology_DisableDowntime.Set(false))
+		defer func() {
+			server_utils.ResetTestState()
+			serverAds.DeleteAll()
+			filteredServersMutex.Lock()
+			defer filteredServersMutex.Unlock()
+			filteredServers = map[string]filterType{}
+		}()
+
+		assert.Len(t, filteredServers, 0)
+		topoServer := httptest.NewServer(http.HandlerFunc(mockTopoJSONHandler))
+		defer topoServer.Close()
+		require.NoError(t, param.Federation_TopologyNamespaceUrl.Set(topoServer.URL))
+
+		downtimeServer := httptest.NewServer(http.HandlerFunc(mockTopoDowntimeXMLHandler))
+		t.Cleanup(func() {
+			downtimeServer.Close()
+		})
+		require.NoError(t, param.Federation_TopologyDowntimeUrl.Set(downtimeServer.URL))
+
+		err := AdvertiseOSDF(context.Background())
+		require.NoError(t, err)
+
+		assert.Len(t, filteredServers, 1)
+	})
 }

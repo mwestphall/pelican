@@ -40,7 +40,7 @@ func createPromMetricToken() (string, error) {
 	promMetricTokCfg.Issuer = serverUrl
 	promMetricTokCfg.AddAudiences(serverUrl)
 	promMetricTokCfg.Subject = serverUrl
-	promMetricTokCfg.Claims = map[string]string{"scope": token_scopes.Monitoring_Scrape.String()}
+	promMetricTokCfg.AddScopes(token_scopes.Monitoring_Scrape)
 
 	// CreateToken also handles validation for us
 	tok, err := promMetricTokCfg.CreateToken()
@@ -64,7 +64,7 @@ func promMetricAuthHandler(ctx *gin.Context) {
 		// 1.director scraper 2.server (self) scraper 3.authenticated web user (via cookie)
 		authOption := token.AuthOption{
 			Sources: []token.TokenSource{token.Header, token.Cookie},
-			Issuers: []token.TokenIssuer{token.FederationIssuer, token.LocalIssuer},
+			Issuers: []token.TokenIssuer{token.FederationIssuer, token.LocalIssuer, token.APITokenIssuer},
 			Scopes:  []token_scopes.TokenScope{token_scopes.Monitoring_Scrape}}
 
 		status, ok, err := token.Verify(ctx, authOption)
@@ -89,7 +89,7 @@ func promQueryEngineAuthHandler(av1 *route.Router) gin.HandlerFunc {
 			authOption := token.AuthOption{
 				// Cookie for web user access and header for external service like Grafana to access
 				Sources: []token.TokenSource{token.Cookie, token.Header},
-				Issuers: []token.TokenIssuer{token.LocalIssuer},
+				Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
 				Scopes:  []token_scopes.TokenScope{token_scopes.Monitoring_Query}}
 
 			status, ok, err := token.Verify(c, authOption)

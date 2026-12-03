@@ -14,11 +14,11 @@
 # limitations under the License.
 #
 
-# This file contains structured documentaion about the scopes of JWTs
+# This file contains structured documentation about the scopes of JWTs
 # that will be issued and exchanged for Pelican servers to communicate with
 # each other as well as for users to access functions in Pelican server Web UI
 
-# Naming covention: <resource_name>.<action_name> snake case for naming
+# Naming convention: <resource_name>.<action_name> snake case for naming
 
 ############################
 #     Top-level Scopes     #
@@ -48,14 +48,104 @@ description: >-
 issuedBy: ["client"]
 acceptedBy: ["registry"]
 ---
+name: pelican.director_advertise
+description: >-
+  Permits a director service to advertise with another director in the federation
+issuedBy: ["director"]
+acceptedBy: ["director"]
+---
+name: pelican.downtime_create
+description: >-
+  Permits origin and cache to create downtimes at the registry
+issuedBy: ["origin", "cache"]
+acceptedBy: ["registry"]
+---
+name: pelican.downtime_modify
+description: >-
+  Permits origin and cache to modify existing downtimes at the registry
+issuedBy: ["origin", "cache"]
+acceptedBy: ["registry"]
+---
+name: pelican.downtime_delete
+description: >-
+  Permits origin and cache to delete downtimes at the registry
+issuedBy: ["origin", "cache"]
+acceptedBy: ["registry"]
+---
+name: pelican.metadata
+description: >-
+  Permits an origin to publish object-commit events to a configured external metadata endpoint.
+  This scope must also possess a path to be valid, eg pelican.metadata:/foo, where the path is
+  the federation prefix of the namespace whose object the event describes.
+issuedBy: ["origin"]
+acceptedBy: ["*"]
+pathBearing: true
+---
 ############################
 #      Web UI Scopes       #
 ############################
 name: web_ui.access
 description: >-
-  For user to access various server Web UI
+  Sign in to this server's web interface.
+  New accounts receive this permission automatically.
 issuedBy: ["*"]
 acceptedBy: ["*"]
+userGrantable: true
+---
+############################
+#  Server Management Scopes #
+############################
+# These scopes are user-grantable: the management UI can assign them
+# directly to users or groups. They feed EffectiveScopes(user) which
+# CheckAdmin / CheckUserAdmin / CheckCollectionAdmin all consult.
+# The data-access scopes below (wlcg.*, scitokens.*) are intentionally
+# NOT user-grantable; they describe per-token capabilities for
+# bearer-token authorization on the data plane.
+name: server.admin
+description: >-
+  Full administrative access: users, groups, collections, and settings.
+  Includes server.user_admin and server.collection_admin.
+issuedBy: ["*"]
+acceptedBy: ["*"]
+userGrantable: true
+---
+name: server.user_admin
+description: >-
+  Manage users and ordinary groups, including creating accounts and
+  sending password-set links.
+  Cannot change administrator accounts.
+issuedBy: ["*"]
+acceptedBy: ["*"]
+userGrantable: true
+---
+name: server.collection_admin
+description: >-
+  Create, modify, and delete collections and manage their ACLs.
+issuedBy: ["*"]
+acceptedBy: ["*"]
+userGrantable: true
+---
+############################
+# Logging Management Scopes#
+############################
+name: pelican.logging_modify
+description: >-
+  Permits modification of server log levels at runtime
+issuedBy: ["*"]
+acceptedBy: ["*"]
+---
+name: pelican.log_read
+description: >-
+  Permits the reading of the server's buffer of recent log lines,
+  through the web UI's log viewer or the /api/v1.0/logs endpoints.
+  Granting it is equivalent to granting sight of everything the server
+  logs, which is why it is separable from server.admin rather than
+  implied by every lesser role. The scope is resolved from the user's
+  grants when a request arrives, so it governs what an account may
+  reach and not what any particular credential may do.
+issuedBy: ["web_ui"]
+acceptedBy: ["web_ui"]
+userGrantable: true
 ---
 ############################
 #     Registry Scopes      #
@@ -74,12 +164,16 @@ description: >-
   For server's Prometheus instance to scrape its Prometheus http data exporter at /metrics
 issuedBy: ["*"]
 acceptedBy: ["*"]
+userGrantable: true
 ---
 name: monitoring.query
 description: >-
-  For Web UI user and third-party tools to access server's Prometheus query engine endpoints at /api/v1.0/prometheus
+  View server metrics. Required for the web UI's metrics dashboards
+  and for external monitoring tools (e.g. Grafana) to read this
+  server's metrics through its Prometheus-compatible query endpoint.
 issuedBy: ["web_ui"]
 acceptedBy: ["*"]
+userGrantable: true
 ---
 ############################
 #       Broker Scopes      #
@@ -112,29 +206,46 @@ issuedBy: ["localcache"]
 acceptedBy: ["localcache"]
 ---
 ############################
-#      Storage Scopes      #
+#       WLCG Scopes        #
 ############################
-name: "storage.read"
+name: "wlcg.storage.read"
 description: >-
-  For granting object read permissions to the bearer of the token. This scope must also posses a path to be valid, eg `storage.read:/foo/bar`
+  For granting object read permissions to the bearer of the token. This scope must also posses a path to be valid, eg `storage.read:/foo/bar`.
 issuedBy: ["origin"]
 acceptedBy: ["origin", "cache"]
 ---
-name: "storage.create"
+name: "wlcg.storage.create"
 description: >-
-  For granting object creation permissions to the bearer of token. This scope must also posses a path to be valid, eg `storage.create:/foo/bar`
+  For granting object creation permissions to the bearer of token. This scope must also posses a path to be valid, eg `storage.create:/foo/bar`.
+  Note that creation permissions do not allow modification of an existing object.
 issuedBy: ["origin"]
 acceptedBy: ["origin", "cache"]
 ---
-name: "storage.modify"
+name: "wlcg.storage.modify"
 description: >-
-  For granting object modification permissions to the bearer of the token. This scope must also posses a path to be valid, eg `storage.modify:/foo/bar`
+  For granting object modification permissions to the bearer of the token. This scope must also posses a path to be valid, eg `storage.modify:/foo/bar`.
 issuedBy: ["origin"]
 acceptedBy: ["origin", "cache"]
 ---
-name: "storage.stage"
+name: "wlcg.storage.stage"
 description: >-
-  For granting object staging permissions to the bearer of the token. This scope must also posses a path to be valid, eg `storage.stage:/foo/bar`
+  For granting object staging permissions to the bearer of the token. This scope must also posses a path to be valid, eg `storage.stage:/foo/bar`.
+issuedBy: ["origin"]
+acceptedBy: ["origin", "cache"]
+---
+############################
+#     Scitokens Scopes     #
+############################
+name: "scitokens.read"
+description: >-
+  For granting object read permissions to the token bearer. This scope must also posses a path to be valid, eg `read:/foo/bar`.
+issuedBy: ["origin"]
+acceptedBy: ["origin", "cache"]
+---
+name: "scitokens.write"
+description: >-
+  For granting object writing permissions to the token bearer. Does not distinguish between creation and modification. This scope must
+  also posses a path to be valid, eg `write:/foo/bar`.
 issuedBy: ["origin"]
 acceptedBy: ["origin", "cache"]
 ---
@@ -164,3 +275,68 @@ description: >-
   For deleting a lot from a cache
 issuedBy: ["origin"]
 acceptedBy: ["cache"]
+---
+name: "lot.reclaim"
+description: >-
+  For reclaiming (releasing) a lot reservation in a cache
+issuedBy: ["origin"]
+acceptedBy: ["cache"]
+---
+############################
+#    Collection Scopes     #
+############################
+name: "collection.create"
+description: >-
+  For creating a new collection
+issuedBy: ["origin"]
+acceptedBy: ["origin", "director"]
+---
+name: "collection.read"
+description: >-
+  For getting/reading the contents of a collection
+issuedBy: ["origin"]
+acceptedBy: ["origin", "director"]
+---
+name: "collection.modify"
+description: >-
+  For modifying the contents of a collection
+issuedBy: ["origin"]
+acceptedBy: ["origin", "director"]
+---
+name: "collection.delete"
+description: >-
+  For deleting a collection
+issuedBy: ["origin"]
+acceptedBy: ["origin", "director"]
+---
+############################
+#       Share Scopes       #
+############################
+name: "share.access"
+description: >-
+  Path-bearing scope minted onto access tokens issued for a "share"
+  (a child collection that delegates a subset of its parent's
+  access). The path component is the share's collection ID — e.g.
+  share.access:/abcdef12 — and the data plane reads it to impersonate
+  the share's owner, not the token bearer, when serving objects
+  under the share's prefix. See docs/collections-design.md for the
+  full design. Not user-grantable: the issuer mints it directly on
+  access tokens, intersecting against the share owner's current
+  parent-collection ACLs at mint and refresh time.
+issuedBy: ["origin"]
+acceptedBy: ["origin", "cache"]
+pathBearing: true
+---
+############################
+#     Transfer Scopes      #
+############################
+name: pelican.transfer
+description: >-
+  Permits the bearer to submit, view, and cancel transfer jobs through the transfer API.
+  On an origin-based transfer service, only get/put operations are allowed.
+  On a standalone transfer server, copy operations between arbitrary origins are permitted.
+  Not granted by default: an administrator must grant it to a user or group (or
+  configure Transfer.EnabledGroups) before the local issuer will mint it.
+issuedBy: ["origin", "transfer"]
+acceptedBy: ["origin", "transfer"]
+userGrantable: true

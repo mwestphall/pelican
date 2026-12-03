@@ -1,6 +1,8 @@
+//go:build server
+
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -28,7 +30,7 @@ var (
 		Use:    "serve",
 		Hidden: true,
 		Short:  "Starts pelican with a list of enabled modules",
-		Long: `Starts pelican with a list of enabled modules [registry, director, cache, origin] to enable better
+		Long: `Starts pelican with a list of enabled modules [registry, director, cache, origin, localcache, broker, transfer] to enable better
 		 end-to-end and integration testing.
 
 		 If the director or namespace registry are enabled, then ensure there is a corresponding url in the
@@ -40,6 +42,7 @@ var (
 )
 
 func init() {
+	rootCmd.AddCommand(serveCmd)
 	serveCmd.Flags().StringSlice("module", []string{}, "Modules to be started.")
 	if err := viper.BindPFlag("Server.Modules", serveCmd.Flags().Lookup("module")); err != nil {
 		panic(err)

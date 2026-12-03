@@ -1,6 +1,8 @@
+//go:build client
+
 /***************************************************************
 *
-* Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+* Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
 *
 * Licensed under the Apache License, Version 2.0 (the "License"); you
 * may not use this file except in compliance with the License.  You may
@@ -21,14 +23,17 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path"
+	"sort"
 	"strconv"
 	"text/tabwriter"
 
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
@@ -46,9 +51,13 @@ func init() {
 	flagSet := lsCmd.Flags()
 	flagSet.StringP("token", "t", "", "Token file to use for transfer")
 	flagSet.BoolP("long", "l", false, "Include extended information")
-	flagSet.BoolP("collectionOnly", "C", false, "List collections only")
-	flagSet.BoolP("objectonly", "O", false, "List objects only")
+	flagSet.BoolP("single-column", "1", false, "Force output to be one entry per line")
+	flagSet.StringP("collections-url", "", "", "URL to use for collection listing, overriding the director's response")
+	flagSet.BoolP("collection-only", "C", false, "List collections only")
+	flagSet.BoolP("object-only", "O", false, "List objects only")
 	flagSet.BoolP("json", "j", false, "Print results in JSON format")
+	flagSet.BoolP("recursive", "r", false, "Recursively list all objects in subdirectories")
+	flagSet.Int("depth", -1, "Maximum depth to recurse (e.g., --depth 2 similar to find . -maxdepth 2). Use -1 for unlimited depth.")
 
 	objectCmd.AddCommand(lsCmd)
 }
@@ -82,19 +91,48 @@ func listMain(cmd *cobra.Command, args []string) error {
 	log.Debugln("Location:", object)
 
 	long, _ := cmd.Flags().GetBool("long")
-	collectionOnly, _ := cmd.Flags().GetBool("collectionOnly")
-	objectOnly, _ := cmd.Flags().GetBool("objectonly")
+	collectionOnly, _ := cmd.Flags().GetBool("collection-only")
+	objectOnly, _ := cmd.Flags().GetBool("object-only")
 	asJSON, _ := cmd.Flags().GetBool("json")
+	singleColumn, _ := cmd.Flags().GetBool("single-column")
+	collectionsUrl, _ := cmd.Flags().GetString("collections-url")
+	recursive, _ := cmd.Flags().GetBool("recursive")
+	depth, _ := cmd.Flags().GetInt("depth")
+
+	// Same behavior as ls, if output is being piped, use single column format
+	if !term.IsTerminal(int(os.Stdout.Fd())) {
+		singleColumn = true
+	}
 
 	if collectionOnly && objectOnly {
 		// If a user specifies collectionOnly and objectOnly, this means basic functionality (list both objects and directories) so just remove the flags
 		return errors.New("cannot specify both collectionOnly (-C) and object only (-O) flags, as they are mutually exclusive")
 	}
 
-	fileInfos, err := client.DoList(ctx, object, client.WithTokenLocation(tokenLocation))
+	// Build options list for DoList
+	options := []client.TransferOption{
+		client.WithTokenLocation(tokenLocation),
+		client.WithCollectionsUrl(collectionsUrl),
+	}
+
+	if recursive {
+		options = append(options, client.WithRecursive(true))
+		if depth >= 0 {
+			options = append(options, client.WithDepth(depth))
+		}
+	} else if depth >= 0 {
+		// If depth is specified without recursive, treat it as recursive with depth limit
+		options = append(options, client.WithRecursive(true))
+		options = append(options, client.WithDepth(depth))
+	}
+
+	fileInfos, err := client.DoList(ctx, object, options...)
 
 	// Exit with failure
 	if err != nil {
+		if handleCredentialPasswordError(err) {
+			os.Exit(1)
+		}
 		// Print the list of errors
 		errMsg := err.Error()
 		var te *client.TransferErrors
@@ -122,6 +160,11 @@ func listMain(cmd *cobra.Command, args []string) error {
 		filteredInfos = append(filteredInfos, info)
 	}
 
+	// Sort entries lexicographically by base name, matching standard ls behavior.
+	sort.Slice(filteredInfos, func(i, j int) bool {
+		return path.Base(filteredInfos[i].Name) < path.Base(filteredInfos[j].Name)
+	})
+
 	// Take our fileInfos and print them in a nice way
 	// if the -l flag was set, we print more information
 	if long {
@@ -136,8 +179,7 @@ func listMain(cmd *cobra.Command, args []string) error {
 			return nil
 		}
 		for _, info := range filteredInfos {
-			// If not json formats, just print out the information in a clean way
-			fmt.Fprintln(w, info.Name+"\t"+strconv.FormatInt(info.Size, 10)+"\t"+info.ModTime.Format("2006-01-02 15:04:05"))
+			fmt.Fprintln(w, formatLongEntry(info))
 		}
 		w.Flush()
 	} else if asJSON {
@@ -153,30 +195,70 @@ func listMain(cmd *cobra.Command, args []string) error {
 		}
 		fmt.Println(string(jsonData))
 	} else {
-		// We print using a tabwriter to enhance readability of the listed files and to make things look nicer
-		totalColumns := 4
-		// column is a counter letting us know what item/column we are on
-		var column int
-		w := tabwriter.NewWriter(os.Stdout, 1, 2, 10, ' ', tabwriter.TabIndent|tabwriter.DiscardEmptyColumns)
-		var line string
-		for _, info := range filteredInfos {
-			line += path.Base(info.Name)
-			//increase our counter
-			column++
-
-			// This section just checks if we go thru <numColumns> times, we print a newline. Otherwise, add the object to the current line with a tab after
-			if column%totalColumns == 0 {
-				fmt.Fprintln(w, line)
-				line = ""
-			} else {
-				line += "\t"
+		// The -l flag takes precedence over the -1 flag
+		if singleColumn {
+			for _, info := range filteredInfos {
+				fmt.Println(path.Base(info.Name))
 			}
+			return nil
 		}
-		// If we have anything remaining in line, print it
-		if line != "" {
-			fmt.Fprintln(w, line)
+		// Determine terminal width; fall back to 80 if unavailable.
+		termWidth := 80
+		if width, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil && width > 0 {
+			termWidth = width
 		}
-		w.Flush()
+
+		names := make([]string, len(filteredInfos))
+		for i, info := range filteredInfos {
+			names[i] = path.Base(info.Name)
+		}
+		printColumns(os.Stdout, names, termWidth)
 	}
 	return nil
+}
+
+// formatLongEntry formats a single FileInfo as a tab-separated row for the
+// long listing (-l) output.  The row has four tab-delimited fields:
+//
+// <name>  <size>  <mod-time>
+//
+// <size> is the decimal byte count for objects; "DIR" for directory/prefix,
+// whose sizes are backend-dependent and not meaningful to the user.
+func formatLongEntry(info client.FileInfo) string {
+	sizeField := strconv.FormatInt(info.Size, 10)
+	if info.IsCollection {
+		sizeField = "DIR"
+	}
+	return info.Name + "\t" + sizeField + "\t" + info.ModTime.Format("2006-01-02 15:04:05")
+}
+
+// printColumns writes names to w in a multi-column layout that fits within
+// termWidth characters.  Each column is sized to the longest name plus two
+// spaces of padding.  Falls back to one entry per line when there is only one
+// column or the list is empty.
+func printColumns(w io.Writer, names []string, termWidth int) {
+	if len(names) == 0 {
+		return
+	}
+
+	const minPadding = 2
+	maxNameLen := 0
+	for _, name := range names {
+		if n := len(name); n > maxNameLen {
+			maxNameLen = n
+		}
+	}
+	colWidth := maxNameLen + minPadding
+	numCols := termWidth / colWidth
+	if numCols < 1 {
+		numCols = 1
+	}
+
+	for i, name := range names {
+		if (i+1)%numCols == 0 || i == len(names)-1 {
+			fmt.Fprintln(w, name)
+		} else {
+			fmt.Fprintf(w, "%-*s", colWidth, name)
+		}
+	}
 }

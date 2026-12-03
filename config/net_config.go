@@ -22,7 +22,6 @@ import (
 	"net"
 	"net/url"
 	"strconv"
-	"sync"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
@@ -37,20 +36,46 @@ func UpdateConfigFromListener(ln net.Listener) {
 		addr := ln.Addr()
 		tcpAddr, ok := addr.(*net.TCPAddr)
 		if ok {
-			viper.Set("Server.WebPort", tcpAddr.Port)
+			if err := param.Server_WebPort.Set(tcpAddr.Port); err != nil {
+				log.WithError(err).Warn("Failed to update Server.WebPort from listener")
+			}
 			serverUrlStr := param.Server_ExternalWebUrl.GetString()
 			serverUrl, err := url.Parse(serverUrlStr)
 			if err == nil {
 				newUrlStr := "https://" + serverUrl.Hostname() + ":" + strconv.Itoa(tcpAddr.Port)
-				viper.Set("Server.WebHost", serverUrl.Hostname())
-				viper.Set("Server.ExternalWebUrl", newUrlStr)
+				if err := param.Server_WebHost.Set(serverUrl.Hostname()); err != nil {
+					log.WithError(err).Warn("Failed to update Server.WebHost from listener")
+				}
+				if err := param.Server_ExternalWebUrl.Set(newUrlStr); err != nil {
+					log.WithError(err).Warn("Failed to update Server.ExternalWebUrl from listener")
+				}
 				if viper.GetString("Federation.DirectorUrl") == serverUrlStr {
-					viper.Set("Federation.DirectorUrl", newUrlStr)
+					if err := param.Set(param.Federation_DirectorUrl, newUrlStr); err != nil {
+						log.WithError(err).Warn("Failed to update Federation.DirectorUrl from listener")
+					}
+				}
+				curAdvUrl := param.Director_AdvertiseUrl.GetString()
+				if curAdvUrl == serverUrlStr || curAdvUrl == "" {
+					if err := param.Director_AdvertiseUrl.Set(newUrlStr); err != nil {
+						log.WithError(err).Warn("Failed to update Director.AdvertiseUrl from listener")
+					}
+				} else if parsed, perr := url.Parse(curAdvUrl); perr == nil && parsed.Port() == "0" {
+					parsed.Host = parsed.Hostname() + ":" + strconv.Itoa(tcpAddr.Port)
+					if err := param.Director_AdvertiseUrl.Set(parsed.String()); err != nil {
+						log.WithError(err).Warn("Failed to update Director.AdvertiseUrl from listener")
+					}
 				}
 				if viper.GetString("Federation.RegistryUrl") == serverUrlStr {
-					viper.Set("Federation.RegistryUrl", newUrlStr)
+					if err := param.Set(param.Federation_RegistryUrl, newUrlStr); err != nil {
+						log.WithError(err).Warn("Failed to update Federation.RegistryUrl from listener")
+					}
 				}
-				fedDiscoveryOnce = &sync.Once{}
+				if brokerUrlStr := viper.GetString("Federation.BrokerUrl"); brokerUrlStr == serverUrlStr {
+					if err := param.Set(param.Federation_BrokerUrl, newUrlStr); err != nil {
+						log.WithError(err).Warn("Failed to update Federation.BrokerUrl from listener")
+					}
+				}
+				resetFedDiscoveryOnce()
 				log.Debugln("Random web port used; updated external web URL to", param.Server_ExternalWebUrl.GetString())
 			} else {
 				log.Errorln("Unable to update external web URL for random port; unable to parse existing URL:", serverUrlStr)

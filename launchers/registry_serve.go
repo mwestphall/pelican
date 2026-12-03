@@ -27,33 +27,33 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/registry"
+	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/web_ui"
 )
 
 func RegistryServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group) error {
 	log.Info("Initializing the namespace registry's database...")
 
-	// Initialize the registry's sqlite database
-	err := registry.InitializeDB()
+	err := database.InitServerDatabase(server_structs.RegistryType)
 	if err != nil {
-		return errors.Wrap(err, "Unable to initialize the namespace registry database")
+		return errors.Wrap(err, "unable to initialize the server database")
 	}
 
-	if param.Server_EnableUI.GetBool() {
-		registry.InitOptionsCache(ctx, egrp)
+	registry.InitOptionsCache(ctx, egrp)
 
-		if err = registry.InitCustomRegistrationFields(); err != nil {
-			return err
-		}
-
-		if err := registry.InitInstConfig(ctx, egrp); err != nil {
-			return err
-		}
+	if err = registry.InitCustomRegistrationFields(); err != nil {
+		return err
 	}
 
-	if config.GetPreferredPrefix() == config.OsdfPrefix {
+	if err := registry.InitInstConfig(ctx, egrp); err != nil {
+		return err
+	}
+
+	if config.GetPreferredPrefix() == config.OsdfPrefix && !param.Topology_DisableOrigins.GetBool() {
 		metrics.SetComponentHealthStatus(metrics.DirectorRegistry_Topology, metrics.StatusWarning, "Start requesting from topology, status unknown")
 		log.Info("Populating registry with namespaces from OSG topology service...")
 		if err := registry.PopulateTopology(ctx); err != nil {
@@ -64,7 +64,7 @@ func RegistryServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group
 		go registry.PeriodicTopologyReload(ctx)
 	}
 
-	rootRouterGroup := engine.Group("/")
+	rootRouterGroup := engine.Group("/", web_ui.ServerHeaderMiddleware)
 	// Register routes for server/Pelican client facing APIs
 	registry.RegisterRegistryAPI(rootRouterGroup)
 	// Register routes for APIs to registry Web UI
@@ -75,9 +75,12 @@ func RegistryServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group
 	// Launch registry prometheus metrics
 	registry.LaunchRegistryMetrics(ctx, egrp)
 
+	// Launch cleanup goroutine for inactive pending registrations
+	registry.LaunchInactiveRegistrationCleanup(ctx, egrp)
+
 	egrp.Go(func() error {
 		<-ctx.Done()
-		return registry.ShutdownRegistryDB()
+		return database.ShutdownDB()
 	})
 
 	return nil

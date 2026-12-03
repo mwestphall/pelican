@@ -1,8 +1,8 @@
-//go:build !windows
+//go:build server && !windows
 
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -29,10 +29,10 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 	"github.com/tg123/go-htpasswd"
 	"golang.org/x/term"
 
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/web_ui"
 )
@@ -115,12 +115,23 @@ func passwordMain(cmd *cobra.Command, args []string) error {
 		return errors.Wrapf(err, "failed to create directory for the password file at %s", filepath.Dir(outPasswordPath))
 	}
 
-	viper.Set(param.Server_UIPasswordFile.GetName(), outPasswordPath)
+	if err := param.Server_UIPasswordFile.Set(outPasswordPath); err != nil {
+		return err
+	}
 	file, err := os.OpenFile(outPasswordPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	file.Close()
+
+	// chown the file to the pelican user
+	user, err := config.GetPelicanUser()
+	if err != nil {
+		return errors.Wrap(err, "no OS user found for pelican")
+	}
+	if err := os.Chown(outPasswordPath, user.Uid, user.Gid); err != nil {
+		return errors.Wrapf(err, "failed to set ownership on %s", outPasswordPath)
+	}
 
 	_, err = htpasswd.New(outPasswordPath, []htpasswd.PasswdParser{htpasswd.AcceptBcrypt}, nil)
 	if err != nil {

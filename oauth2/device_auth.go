@@ -61,6 +61,7 @@ import (
 
 const (
 	errAuthorizationPending = "authorization_pending"
+	errConsentRequired      = "consent_required"
 	errSlowDown             = "slow_down"
 	errAccessDenied         = "access_denied"
 	errExpiredToken         = "expired_token"
@@ -128,17 +129,20 @@ func retrieveDeviceAuth(ctx context.Context, c *Config, v url.Values) (*DeviceAu
 		return nil, fmt.Errorf("oauth2: cannot auth device: %v", err)
 	}
 	if code := r.StatusCode; code < 200 || code > 299 {
-		if code == 400 {
-			contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-			if err != nil {
-				contentType = ""
-			}
-			if contentType == "application/json" {
-				var errMsg oauth2Err
-				if err := json.Unmarshal(body, &errMsg); err == nil {
-					if errMsg.Error == "unauthorized_client" && errMsg.Description == "unknown client" {
-						return nil, ErrUnknownClient
-					}
+		contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil {
+			contentType = ""
+		}
+		if contentType == "application/json" {
+			var errMsg oauth2Err
+			if err := json.Unmarshal(body, &errMsg); err == nil {
+				// OA4MP returns 400 unauthorized_client / "unknown client"
+				if code == 400 && errMsg.Error == "unauthorized_client" && errMsg.Description == "unknown client" {
+					return nil, ErrUnknownClient
+				}
+				// Embedded issuer (and RFC-compliant servers) return 401 invalid_client
+				if code == 401 && errMsg.Error == "invalid_client" {
+					return nil, ErrUnknownClient
 				}
 			}
 		}
@@ -242,7 +246,6 @@ func doTokenRoundTrip(ctx context.Context, req *http.Request) (*oauth2_upstream.
 		return nil, fmt.Errorf("oauth2: cannot fetch token: %v", err)
 	}
 	log.Debugf("Token round trip response code: %v", r.StatusCode)
-	log.Debugf("Token round trip body: %s", body)
 	if code := r.StatusCode; code < 200 || code > 299 {
 		return nil, &oauth2_upstream.RetrieveError{
 			Response: r,
@@ -282,6 +285,13 @@ func doTokenRoundTrip(ctx context.Context, req *http.Request) (*oauth2_upstream.
 	}
 	if token.AccessToken == "" {
 		return nil, errors.New("oauth2: server response missing access_token")
+	} else {
+		log.Debugln("Access token from server response:", token.AccessToken)
+		if token.RefreshToken != "" {
+			log.Debugln("Server response included a refresh token")
+		} else {
+			log.Debugln("Server response did not include a refresh token")
+		}
 	}
 	return token, nil
 }
@@ -323,6 +333,8 @@ func (c *Config) Poll(ctx context.Context, da *DeviceAuth) (*oauth2_upstream.Tok
 			log.Debugf("Remote server requested we slow down; set poll interval to %v seconds", interval)
 		case errAuthorizationPending:
 			log.Debugf("Remote server responded that our authorization is pending")
+		case errConsentRequired:
+			log.Debugf("Remote server responded that the user's consent is required")
 
 		default:
 			return tok, err

@@ -19,6 +19,7 @@
 package server_structs
 
 import (
+	"fmt"
 	"strings"
 )
 
@@ -33,6 +34,7 @@ const (
 	RegistryType
 	BrokerType
 	LocalCacheType
+	TransferType
 )
 
 // Set sets a list of newServers to ServerType instance
@@ -64,7 +66,7 @@ func NewServerType() ServerType {
 }
 
 // Get the string representation of a ServerType instance. This is intended
-// for getting the string form of a single ServerType contant, such as CacheType
+// for getting the string form of a single ServerType constant, such as CacheType
 // OriginType, etc. To get a string slice of enabled servers, use EnabledServerString()
 func (sType ServerType) String() string {
 	switch sType {
@@ -80,6 +82,8 @@ func (sType ServerType) String() string {
 		return "Registry"
 	case BrokerType:
 		return "Broker"
+	case TransferType:
+		return "Transfer"
 	}
 	return "Unknown"
 }
@@ -104,6 +108,32 @@ func (sType *ServerType) SetString(name string) bool {
 	case "broker":
 		*sType |= BrokerType
 		return true
+	case "transfer":
+		*sType |= TransferType
+		return true
 	}
 	return false
+}
+
+// ServerTypeFromString parses a case-insensitive service name into the
+// corresponding ServerType constant, returning an error for unrecognized names.
+func ServerTypeFromString(name string) (ServerType, error) {
+	switch strings.ToLower(name) {
+	case "cache":
+		return CacheType, nil
+	case "localcache":
+		return LocalCacheType, nil
+	case "origin":
+		return OriginType, nil
+	case "director":
+		return DirectorType, nil
+	case "registry":
+		return RegistryType, nil
+	case "broker":
+		return BrokerType, nil
+	case "transfer":
+		return TransferType, nil
+	default:
+		return 0, fmt.Errorf("unrecognized server type %q", name)
+	}
 }

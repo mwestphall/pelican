@@ -24,15 +24,16 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 func TestFilterNsAdsForCache(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	tests := []struct {
 		desc          string
 		permittedNS   []string
@@ -86,7 +87,7 @@ func TestFilterNsAdsForCache(t *testing.T) {
 	server_utils.ResetTestState()
 	defer server_utils.ResetTestState()
 
-	nsAds := []server_structs.NamespaceAdV2{
+	nsAds := []server_structs.NamespaceAd{
 		{
 			Path: "/ns1",
 		},
@@ -130,9 +131,12 @@ func TestFilterNsAdsForCache(t *testing.T) {
 	for _, testInput := range tests {
 		t.Run(testInput.desc, func(t *testing.T) {
 			test_utils.InitClient(t, nil)
-			viper.Set("Federation.DirectorURL", ts.URL)
+			// We don't bother passing info to the federation mock server
+			// because we only need it to be queryable (not to be correct)
+			test_utils.MockFederationRoot(t, nil, nil)
+			require.NoError(t, param.Set(param.Federation_DirectorUrl, ts.URL))
 			if testInput.permittedNS != nil {
-				viper.Set("Cache.PermittedNamespaces", testInput.permittedNS)
+				require.NoError(t, param.Cache_PermittedNamespaces.Set(testInput.permittedNS))
 			}
 			defer server_utils.ResetTestState()
 
@@ -143,60 +147,6 @@ func TestFilterNsAdsForCache(t *testing.T) {
 
 			require.Equal(t, testInput.expectedNumNS, len(filteredNS))
 
-		})
-	}
-}
-
-func TestGetX509PrefixesFromDirector(t *testing.T) {
-	tests := []struct {
-		desc             string
-		directorPrefixes []string
-	}{
-		{
-			desc:             "TestNonEmptySlice",
-			directorPrefixes: []string{"pref1", "pref2", "pref3"},
-		},
-		{
-			desc:             "TestEmptySlice",
-			directorPrefixes: []string{},
-		},
-	}
-	server_utils.ResetTestState()
-	defer server_utils.ResetTestState()
-
-	nsAds := []server_structs.NamespaceAdV2{}
-
-	for _, testInput := range tests {
-		t.Run(testInput.desc, func(t *testing.T) {
-			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				if req.URL.String() == "/api/v2.0/director/listNamespaces" {
-					jsonbytes, err := json.Marshal(nsAds)
-					require.NoError(t, err)
-
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusOK)
-					_, err = w.Write(jsonbytes)
-					require.NoError(t, err)
-				} else {
-					jsonbytes, err := json.Marshal(testInput.directorPrefixes)
-					require.NoError(t, err)
-
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusOK)
-					_, err = w.Write(jsonbytes)
-					require.NoError(t, err)
-				}
-			}))
-			defer ts.Close()
-
-			cacheServer := &CacheServer{}
-
-			test_utils.InitClient(t, nil)
-			viper.Set("Federation.DirectorURL", ts.URL)
-			err := cacheServer.GetNamespaceAdsFromDirector()
-			require.NoError(t, err)
-			cachePrefixes := viper.Get("Cache.X509ClientAuthenticationPrefixes")
-			require.Equal(t, testInput.directorPrefixes, cachePrefixes)
 		})
 	}
 }

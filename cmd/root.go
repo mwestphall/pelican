@@ -1,6 +1,8 @@
+//go:build client || server
+
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -20,8 +22,8 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,7 +37,8 @@ import (
 
 	"github.com/pelicanplatform/pelican/cmd/config_printer"
 	"github.com/pelicanplatform/pelican/config"
-	"github.com/pelicanplatform/pelican/launchers"
+	"github.com/pelicanplatform/pelican/logging"
+	"github.com/pelicanplatform/pelican/param"
 )
 
 type uint16Value uint16
@@ -50,11 +53,26 @@ var (
 		Long: `The pelican software allows one to build and interact
 with data federations, enabling the sharing of objects and collections
 across multiple dataset providers.`,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			debugFlag, err := cmd.Flags().GetBool("debug")
+			if err != nil {
+				return err
+			}
+			if debugFlag {
+				if err := param.Logging_Level.Set("debug"); err != nil {
+					return err
+				}
+			}
+			// Cobra flag parsing happens before PersistentPreRunE.
+			// Refresh the cached config so generated param accessors see any flag values.
+			_, err = param.Refresh()
+			return err
+		},
 	}
 
 	// We want the value of this port flag to correspond to the Port viper key.
 	// However, only one flag pointer can correspond to the key.  If we define this
-	// in `pelican registry serve` and `pelican director serve`, then whatever init()
+	// in `pelican-server registry serve` and `pelican-server director serve`, then whatever init()
 	// function is run second will be the only one that is set (the first definition
 	// of the flag is overwritten and thus ignored).
 	//
@@ -84,23 +102,49 @@ func (i *uint16Value) Type() string {
 
 func (i *uint16Value) String() string { return strconv.FormatUint(uint64(*i), 10) }
 
+// egrpPostHandler is a hook for server-specific error handling in Execute().
+// It returns (handled, result) where handled=true means the error was consumed.
+var egrpPostHandler func(error) (bool, error)
+
 func Execute() error {
+	// log.Fatal writes the entry and then calls os.Exit, which runs no defers.
+	// Without this the fatal line -- the one explaining why the process died --
+	// sits in the async writer's buffer and is never written. logrus runs exit
+	// handlers after the entry has been handed to the writer, so the flush sees
+	// it. Registered before any command can log.
+	log.RegisterExitHandler(logging.EnterSyncMode)
+
 	egrp, egrpCtx := errgroup.WithContext(context.Background())
 	ctx := context.WithValue(egrpCtx, config.EgrpKey, egrp)
+	// Register the errgroup with the logging subsystem so the asynchronous log
+	// writer (and its compression worker) run under the errgroup and stop when
+	// the context is cancelled.
+	logging.SetErrgroup(ctx, egrp)
 	exeErr := rootCmd.ExecuteContext(ctx)
 	if exeErr != nil {
-		log.Errorln("Fatal error occurred at the start of the program. Cleanup started:", exeErr)
+		log.Debugln("Fatal error occurred at the start of the program. Cleanup started:", exeErr)
 	}
+	// Stop the async log writer's drain goroutine and flip it to synchronous mode
+	// so egrp.Wait below does not block on it (notably for one-shot commands whose
+	// context is never cancelled) and any log lines emitted during the remaining
+	// shutdown go straight to the log file rather than being buffered. It blocks
+	// only until the writer has flushed and exited.
+	logging.EnterSyncMode()
 	// Wait until all goroutines in errgroup finish their clean up
 	egrpErr := egrp.Wait()
-	if egrpErr == launchers.ErrExitOnSignal {
-		fmt.Println("Pelican is safely exited")
-		return nil
-	} else if egrpErr == launchers.ErrRestart {
-		fmt.Println("Restarting server...")
-		return restartProgram()
+
+	// Flush logs if necessary, after all logging and cleanup is complete
+	logging.FlushLogs(false)
+	if out, ok := log.StandardLogger().Out.(*os.File); ok {
+		_ = out.Sync()
 	}
-	// Other errors we got from the errogroup
+
+	if egrpPostHandler != nil {
+		if handled, result := egrpPostHandler(egrpErr); handled {
+			return result
+		}
+	}
+	// Other errors we got from the errgroup
 	if egrpErr != nil {
 		log.Errorln("Fatal error occurred that lead to the shutdown of the process:", egrpErr)
 		return egrpErr
@@ -124,33 +168,27 @@ func restartProgram() error {
 }
 
 func init() {
-	cobra.OnInitialize(config.InitConfig)
-	rootCmd.AddCommand(objectCmd)
-	objectCmd.CompletionOptions.DisableDefaultCmd = true
-	rootCmd.AddCommand(directorCmd)
-	rootCmd.AddCommand(registryCmd)
-	rootCmd.AddCommand(originCmd)
-	rootCmd.AddCommand(cacheCmd)
-	rootCmd.AddCommand(namespaceCmd)
-	rootCmd.AddCommand(rootConfigCmd)
-	rootCmd.AddCommand(rootPluginCmd)
-	rootCmd.AddCommand(serveCmd)
-	rootCmd.AddCommand(generateCmd)
 	rootCmd.AddCommand(config_printer.ConfigCmd)
 	preferredPrefix := config.GetPreferredPrefix()
 	rootCmd.Use = strings.ToLower(preferredPrefix.String())
+	// If the binary name differs from the prefix (e.g. pelican-server), use
+	// the actual binary name so that help output matches the executable.
+	if binName := filepath.Base(os.Args[0]); binName != "" {
+		rootCmd.Use = binName
+	}
+	rootCmd.DisableAutoGenTag = true
 
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.config/pelican/pelican.yaml)")
 
-	rootCmd.PersistentFlags().BoolP("debug", "d", false, "Enable debug logs")
+	rootCmd.PersistentFlags().BoolP("debug", "d", false, "Enable debug log messages")
 
 	rootCmd.PersistentFlags().StringP("federation", "f", "", "Pelican federation to utilize")
-	if err := viper.BindPFlag("Federation.DiscoveryUrl", rootCmd.PersistentFlags().Lookup("federation")); err != nil {
+	if err := viper.BindPFlag(param.Federation_DiscoveryUrl.GetName(), rootCmd.PersistentFlags().Lookup("federation")); err != nil {
 		panic(err)
 	}
 
 	rootCmd.PersistentFlags().StringP("log", "L", "", "Specified log output file")
-	if err := viper.BindPFlag("Logging.LogLocation", rootCmd.PersistentFlags().Lookup("log")); err != nil {
+	if err := viper.BindPFlag(param.Logging_LogLocation.GetName(), rootCmd.PersistentFlags().Lookup("log")); err != nil {
 		panic(err)
 	}
 
@@ -165,10 +203,7 @@ func init() {
 	if err := viper.BindPFlag("config", rootCmd.PersistentFlags().Lookup("config")); err != nil {
 		panic(err)
 	}
-	if err := viper.BindPFlag("Debug", rootCmd.PersistentFlags().Lookup("debug")); err != nil {
-		panic(err)
-	}
-	if err := viper.BindPFlag("Server.WebPort", portFlag); err != nil {
+	if err := viper.BindPFlag(param.Server_WebPort.GetName(), portFlag); err != nil {
 		panic(err)
 	}
 }

@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2025, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -26,14 +26,14 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 const (
@@ -51,6 +51,8 @@ const (
 )
 
 func TestFederationDiscoveryHandler(t *testing.T) {
+	setGinTestMode()
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	router := gin.Default()
 	router.GET("/test", federationDiscoveryHandler)
 
@@ -94,14 +96,6 @@ func TestFederationDiscoveryHandler(t *testing.T) {
 			expectedReg: mockRegUrlWoPort,
 			statusCode:  200,
 		},
-		{
-			name:        "dir-empty",
-			dirUrl:      "",
-			regUrl:      mockRegUrlWoPort,
-			expectedDir: "",
-			expectedReg: "",
-			statusCode:  500,
-		},
 		// registry url tests
 		{
 			name:        "reg-with-non-443-port",
@@ -127,25 +121,23 @@ func TestFederationDiscoveryHandler(t *testing.T) {
 			expectedReg: mockRegUrlWoPort,
 			statusCode:  200,
 		},
-		{
-			name:        "reg-empty",
-			dirUrl:      mockDirUrlWoPort,
-			regUrl:      "",
-			expectedDir: "",
-			expectedReg: "",
-			statusCode:  500,
-		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			server_utils.ResetTestState()
-			viper.Set("ConfigDir", t.TempDir())
-			viper.Set("Federation.DirectorUrl", tc.dirUrl)
-			viper.Set("Federation.RegistryUrl", tc.regUrl)
-			config.InitConfig()
-			require.NoError(t, config.InitClient())
+			fedInfo := pelican_url.FederationDiscovery{DirectorEndpoint: tc.dirUrl, RegistryEndpoint: tc.regUrl}
+			test_utils.MockFederationRoot(t, &fedInfo, nil)
+			test_utils.InitClient(t, map[param.Param]any{
+				param.Federation_DiscoveryUrl: param.Federation_DiscoveryUrl.GetString(),
+				param.Federation_DirectorUrl:  tc.dirUrl,
+				param.Federation_RegistryUrl:  tc.regUrl,
+				param.TLSSkipVerify:           true,
+			})
 
+			// Enable federation metadata hosting for the test -- must be done _after_
+			// the test client initialization because that function blows out any existing params
+			require.NoError(t, param.Director_EnableFederationMetadataHosting.Set(true))
 			w := httptest.NewRecorder()
 			req, _ := http.NewRequest("GET", "/test", nil)
 			router.ServeHTTP(w, req)
@@ -163,6 +155,8 @@ func TestFederationDiscoveryHandler(t *testing.T) {
 }
 
 func TestOidcDiscoveryHandler(t *testing.T) {
+	setGinTestMode()
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	router := gin.Default()
 	server_utils.RegisterOIDCAPI(router.Group("/test"), true)
 
@@ -201,22 +195,18 @@ func TestOidcDiscoveryHandler(t *testing.T) {
 			expectedJwks:   mockDirUrlWoPort + directorJWKSPath,
 			statusCode:     200,
 		},
-		{
-			name:           "empty-dir",
-			dirUrl:         "",
-			expectedIssuer: "",
-			expectedJwks:   "",
-			statusCode:     500,
-		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			server_utils.ResetTestState()
-			viper.Set("ConfigDir", t.TempDir())
-			viper.Set("Federation.DirectorUrl", tc.dirUrl)
-			config.InitConfig()
-			require.NoError(t, config.InitClient())
+			fedInfo := pelican_url.FederationDiscovery{DirectorEndpoint: tc.dirUrl}
+			test_utils.MockFederationRoot(t, &fedInfo, nil)
+			test_utils.InitClient(t, map[param.Param]any{
+				param.Federation_DiscoveryUrl: param.Federation_DiscoveryUrl.GetString(),
+				param.Federation_DirectorUrl:  tc.dirUrl,
+				param.TLSSkipVerify:           true,
+			})
 
 			w := httptest.NewRecorder()
 			req, _ := http.NewRequest("GET", "/test"+oidcDiscoveryPath, nil)

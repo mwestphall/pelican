@@ -19,10 +19,11 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -37,10 +38,12 @@ func TestGetSecret(t *testing.T) {
 	})
 	t.Run("generate-32B-hash", func(t *testing.T) {
 		tmp := t.TempDir()
-		keyName := filepath.Join(tmp, "issuer.key")
-		viper.Set(param.IssuerKey.GetName(), keyName)
+		keyDir := filepath.Join(tmp, "issuer-keys")
+		require.NoError(t, param.IssuerKeysDirectory.Set(keyDir))
 
-		get, err := GetSecret()
+		currentIssuerKey, err := GetIssuerPrivateJWK()
+		require.NoError(t, err)
+		get, err := GetSecret(currentIssuerKey)
 		require.NoError(t, err)
 		assert.Len(t, get, 32)
 	})
@@ -55,53 +58,118 @@ func TestEncryptString(t *testing.T) {
 
 	t.Run("encrypt-without-err", func(t *testing.T) {
 		tmp := t.TempDir()
-		keyName := filepath.Join(tmp, "issuer.key")
-		viper.Set(param.IssuerKey.GetName(), keyName)
+		keyDir := filepath.Join(tmp, "issuer-keys")
+		require.NoError(t, param.IssuerKeysDirectory.Set(keyDir))
 
-		get, err := EncryptString("Some secret to encrypt")
+		encrypted, err := EncryptString("Some secret to encrypt")
 		require.NoError(t, err)
-		assert.NotEmpty(t, get)
+		assert.NotEmpty(t, encrypted)
+
+		// Verify format is $KEYID.$NONCE.$MESSAGE
+		parts := strings.Split(encrypted, ".")
+		require.Len(t, parts, 3)
+		assert.NotEmpty(t, parts[0]) // keyID
+		assert.NotEmpty(t, parts[1]) // nonce
+		assert.NotEmpty(t, parts[2]) // message
 	})
 }
 
 func TestDecryptString(t *testing.T) {
 	ResetConfig()
 
+	tmp := t.TempDir()
+	keyDir := filepath.Join(tmp, "issuer-keys")
+	require.NoError(t, param.IssuerKeysDirectory.Set(keyDir))
+
 	t.Cleanup(func() {
 		ResetConfig()
 	})
+
 	t.Run("decrypt-without-err", func(t *testing.T) {
-		tmp := t.TempDir()
-		keyName := filepath.Join(tmp, "issuer.key")
-		viper.Set(param.IssuerKey.GetName(), keyName)
-
 		secret := "Some secret to encrypt"
-
-		getEncrypt, err := EncryptString(secret)
+		encrypted, err := EncryptString(secret)
 		require.NoError(t, err)
-		assert.NotEmpty(t, getEncrypt)
+		assert.NotEmpty(t, encrypted)
 
-		getDecrypt, err := DecryptString(getEncrypt)
+		decrypted, _, err := DecryptString(encrypted)
 		require.NoError(t, err)
-		assert.Equal(t, secret, getDecrypt)
+		assert.Equal(t, secret, decrypted)
 	})
 
-	t.Run("diff-secrets-yield-diff-result", func(t *testing.T) {
-		tmp := t.TempDir()
-		keyName := filepath.Join(tmp, "issuer.key")
-		viper.Set(param.IssuerKey.GetName(), keyName)
-
+	t.Run("decrypt-with-another-invalid-key", func(t *testing.T) {
 		secret := "Some secret to encrypt"
-
-		getEncrypt, err := EncryptString(secret)
+		encrypted, err := EncryptString(secret)
 		require.NoError(t, err)
-		assert.NotEmpty(t, getEncrypt)
 
-		newKeyName := filepath.Join(tmp, "new-issuer.key")
-		viper.Set(param.IssuerKey.GetName(), newKeyName)
+		// Mock key rotation after encryption: change the key ID in the encrypted string
+		parts := strings.Split(encrypted, ".")
+		parts[0] = "another-valid-key-id"
+		encrypted = strings.Join(parts, ".")
 
-		getDecrypt, err := DecryptString(getEncrypt)
+		_, _, err = DecryptString(encrypted)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "the key used for encryption (with ID another-valid-key-id) is not found")
+	})
+
+	t.Run("decrypt-with-invalid-format", func(t *testing.T) {
+		_, _, err := DecryptString("invalid.format")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid encrypted string format")
+	})
+
+	t.Run("decrypt-with-invalid-nonce", func(t *testing.T) {
+		secret := "Some secret to encrypt"
+		encrypted, err := EncryptString(secret)
 		require.NoError(t, err)
-		assert.NotEqual(t, secret, getDecrypt)
+
+		// Change the nonce in the encrypted string
+		parts := strings.Split(encrypted, ".")
+		parts[1] = "invalid-nonce"
+		encrypted = strings.Join(parts, ".")
+
+		_, _, err = DecryptString(encrypted)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to decode nonce")
+	})
+
+	t.Run("decrypt-with-multiple-keys", func(t *testing.T) {
+		firstKey, err := GetIssuerPrivateJWK()
+		require.NoError(t, err)
+		firstKeyID := firstKey.KeyID()
+
+		// Encrypt with the first key
+		secret := "Some secret to encrypt"
+		encrypted, err := EncryptString(secret)
+		require.NoError(t, err)
+		assert.NotEmpty(t, encrypted)
+
+		// Simulate key rotation
+		// 1. rename the first key file to increase its lexical order
+		keyFiles, err := os.ReadDir(keyDir)
+		require.NoError(t, err)
+		require.Len(t, keyFiles, 1)
+		// Note: Pelican generates key files with current timestamp + random number, e.g. pelican_generated_1746649043717835139_2388454454.pem
+		err = os.Rename(filepath.Join(keyDir, keyFiles[0].Name()), filepath.Join(keyDir, "pelican_generated_2.pem"))
+		require.NoError(t, err)
+
+		// 2. add a new key to the issuer keys directory
+		_, err = GeneratePEM(keyDir)
+		require.NoError(t, err)
+
+		// Note: Pelican uses the lexical order of the key files to determine current key (lower lexical order is the current key)
+		keyChanged, err := RefreshKeys()
+		require.NoError(t, err)
+		assert.True(t, keyChanged)
+
+		secondKey, err := GetIssuerPrivateJWK()
+		require.NoError(t, err)
+		secondKeyID := secondKey.KeyID()
+		assert.NotEqual(t, firstKeyID, secondKeyID)
+
+		// Now DecryptString should still be able to decrypt using the old key
+		decrypted, keyIdUsedInEncryption, err := DecryptString(encrypted)
+		require.NoError(t, err)
+		assert.Equal(t, firstKeyID, keyIdUsedInEncryption)
+		assert.Equal(t, secret, decrypted)
 	})
 }

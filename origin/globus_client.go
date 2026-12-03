@@ -41,6 +41,7 @@ import (
 	pelican_oauth2 "github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/utils"
 	"github.com/pelicanplatform/pelican/web_ui"
 )
 
@@ -61,17 +62,43 @@ var (
 	globusOAuthCfgError error
 )
 
+// ResetGlobusOAuthCfg resets the cached OAuth2 configuration so it will
+// be rediscovered on the next call to GetGlobusOAuthCfg.  This is
+// intended for use in tests only.
+func ResetGlobusOAuthCfg() {
+	onceGlobusOAuthCfg = sync.Once{}
+	globusOAuthCfg = nil
+	globusOAuthCfgError = nil
+}
+
 const (
-	globusIssuerEndpoint          = "https://auth.globus.org/" // Globus issuer endpoint
-	globusTransferServer          = "transfer.api.globus.org"  // The resource name for the Globus transfer API server
-	globusTransferEndpointBaseUrl = "https://transfer.api.globus.org/v0.10/endpoint/"
-	globusTransferBaseScope       = "urn:globus:auth:scope:transfer.api.globus.org:all"
+	globusTransferServer    = "transfer.api.globus.org" // The resource name for the Globus transfer API server
+	globusTransferBaseScope = "urn:globus:auth:scope:transfer.api.globus.org:all"
 )
+
+// globusIssuerURL returns the configurable Globus OIDC issuer URL.
+func globusIssuerURL() string {
+	if v := param.Origin_GlobusIssuerURL.GetString(); v != "" {
+		return v
+	}
+	return "https://auth.globus.org/"
+}
+
+// globusTransferAPIBaseURL returns the configurable Globus Transfer API base URL.
+func globusTransferAPIBaseURL() string {
+	if v := param.Origin_GlobusTransferAPIBaseUrl.GetString(); v != "" {
+		return v
+	}
+	return "https://transfer.api.globusonline.org/v0.10/"
+}
 
 const (
 	// We render the frontend and call the API from there for better user experience
 	globusCallbackPath = "/view/origin/globus/callback"
 )
+
+const globusTokenFileExt = ".tok"                  // File extension for caching Globus access token
+const globusTransferTokenFileExt = ".transfer.tok" // File extension for caching Globus transfer token
 
 // Setup the OAuth2 config for Globus backend
 func setupGlobusOAuthCfg() {
@@ -116,7 +143,7 @@ func setupGlobusOAuthCfg() {
 	}
 
 	// 2. Get Globus OAuth endpoints
-	iss, err := config.GetIssuerMetadata(globusIssuerEndpoint)
+	iss, err := config.GetIssuerMetadata(globusIssuerURL())
 	if err != nil {
 		globusOAuthCfgError = err
 		return
@@ -124,7 +151,9 @@ func setupGlobusOAuthCfg() {
 
 	redirUrl, err := pelican_oauth2.GetRedirectURL(globusCallbackPath)
 	if err != nil {
-		globusOAuthCfgError = err
+		errMsg := err.Error()
+		errMsg += fmt.Sprintf(". The Globus app expects the following redirect URL: %s", redirUrl)
+		globusOAuthCfgError = errors.New(errMsg)
 		return
 	}
 
@@ -132,11 +161,12 @@ func setupGlobusOAuthCfg() {
 		RedirectURL:  redirUrl,
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
-		Scopes:       append(iss.ScopesSupported, globusTransferBaseScope),
+		Scopes:       iss.ScopesSupported,
 		Endpoint: oauth2.Endpoint{
 			AuthURL:       iss.AuthURL,
 			DeviceAuthURL: iss.DeviceAuthURL,
 			TokenURL:      iss.TokenURL,
+			AuthStyle:     oauth2.AuthStyleInHeader,
 		},
 	}
 
@@ -161,7 +191,7 @@ func getGlobusResourceToken(token *oauth2.Token, name string) (globusTok *oauth2
 	for _, tokInt := range tokArr {
 		tok, ok := tokInt.(map[string]interface{})
 		if !ok {
-			err = fmt.Errorf("Globus resource token is not a map with string keys and interface values: %T", tokInt)
+			err = fmt.Errorf("the Globus resource token is not a map with string keys and interface values: %T", tokInt)
 			return
 		}
 		rs, ok := tok["resource_server"]
@@ -336,7 +366,7 @@ func handleGlobusCallback(ctx *gin.Context) {
 
 	token, err := client.Exchange(c, req.Code)
 	if err != nil {
-		log.Errorf("Error in exchanging code for token:  %v", err)
+		log.Errorf("Error in exchanging code for token: %v", err)
 		ctx.JSON(http.StatusInternalServerError,
 			server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -370,7 +400,7 @@ func handleGlobusCallback(ctx *gin.Context) {
 	}
 
 	// Get the https server of the collection from Globus transfer API server
-	transferReq, err := http.NewRequest(http.MethodGet, globusTransferEndpointBaseUrl+cid, nil)
+	transferReq, err := http.NewRequest(http.MethodGet, globusTransferAPIBaseURL()+"endpoint/"+cid, nil)
 	if err != nil {
 		log.Errorf("Error creating http request for Globus transfer API: %v", err)
 		ctx.JSON(http.StatusInternalServerError,
@@ -437,16 +467,21 @@ func handleGlobusCallback(ctx *gin.Context) {
 		return
 	}
 
-	// We have all the data in place, let's create/update related data strcutures:
-	// 1. Pesist access token to disk for XRootD to read
-	// 2.	Update in-memory globusExports struct with the OAuth token (both access and refresh token),
-	//    	HttpsServer, and display name (from Globus API)
-	// 3. Update origin DB to persist the refresh token, HttpsServer, and display name
+	// We have all the data in place, let's create/update related data structures:
+	// 1. Persist access tokens to disk for XRootD to read (both transfer and collection tokens)
+	// 2. Update in-memory globusExports struct with the OAuth token (both access and refresh token),
+	//    HttpsServer, and display name (from Globus API)
+	// 3. Update origin DB to persist the refresh tokens, HttpsServer, and display name
 	err = func() error {
 		globusExportsMutex.Lock()
 		defer globusExportsMutex.Unlock()
 
-		if err := persistAccessToken(cid, collectionToken); err != nil {
+		var collectionTokenFile string
+		if collectionTokenFile, err = persistToken(cid, collectionToken, TokenTypeCollection); err != nil {
+			return err
+		}
+		var transferTokenFile string
+		if transferTokenFile, err = persistToken(cid, transferToken, TokenTypeTransfer); err != nil {
 			return err
 		}
 
@@ -454,14 +489,17 @@ func handleGlobusCallback(ctx *gin.Context) {
 			log.Infof("Updating existing Globus export %s with new token", cid)
 			globusExports[cid].HttpsServer = transferJSON.HttpsServer
 			globusExports[cid].Token = collectionToken
+			globusExports[cid].TransferToken = transferToken
 			globusExports[cid].Status = GlobusActivated
 			globusExports[cid].Description = ""
+			globusExports[cid].TokenFile = collectionTokenFile
+			globusExports[cid].TransferTokenFile = transferTokenFile
 			if globusExports[cid].DisplayName == "" || globusExports[cid].DisplayName == cid {
 				globusExports[cid].DisplayName = transferJSON.DisplayName
 			}
 		} else {
 			// We should never go here
-			return fmt.Errorf("Globus collection %s with name %s does not exist in Pelican", cid, transferJSON.DisplayName)
+			return fmt.Errorf("the Globus collection %s with name %s does not exist in Pelican", cid, transferJSON.DisplayName)
 		}
 
 		ok, err := collectionExistsByUUID(cid)
@@ -470,19 +508,21 @@ func handleGlobusCallback(ctx *gin.Context) {
 		}
 		if !ok { // First time activate this collection
 			gc := GlobusCollection{
-				UUID:         cid,
-				Name:         transferJSON.DisplayName,
-				ServerURL:    transferJSON.HttpsServer,
-				RefreshToken: collectionToken.RefreshToken,
+				UUID:                 cid,
+				Name:                 transferJSON.DisplayName,
+				ServerURL:            transferJSON.HttpsServer,
+				RefreshToken:         collectionToken.RefreshToken,
+				TransferRefreshToken: transferToken.RefreshToken,
 			}
 			return createCollection(&gc)
 		} else { // Activated this collection before, but for some reason we want to update the credentials
 			// although in the token refresh logic, if any of the credentials expires,
 			// we should hard-delete this collection entry
 			gc := GlobusCollection{
-				Name:         transferJSON.DisplayName,
-				ServerURL:    transferJSON.HttpsServer,
-				RefreshToken: collectionToken.RefreshToken,
+				Name:                 transferJSON.DisplayName,
+				ServerURL:            transferJSON.HttpsServer,
+				RefreshToken:         collectionToken.RefreshToken,
+				TransferRefreshToken: transferToken.RefreshToken,
 			}
 			return updateCollection(cid, &gc)
 		}
@@ -501,6 +541,7 @@ func handleGlobusCallback(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, globusAuthCallbackRes{NextUrl: nextUrl})
 
 	// Restart the server
+	log.Debugf("Sending the signal to restart the server")
 	config.RestartFlag <- true
 }
 
@@ -549,6 +590,7 @@ func handleGlobusAuth(ctx *gin.Context) {
 	baseScopes := client.Scopes
 	reqScopes := append(
 		baseScopes,
+		fmt.Sprintf("%s[*https://auth.globus.org/scopes/%s/data_access]", globusTransferBaseScope, cid),
 		fmt.Sprintf("https://auth.globus.org/scopes/%s/https", cid),
 		fmt.Sprintf("https://auth.globus.org/scopes/%s/data_access", cid),
 	)
@@ -560,75 +602,90 @@ func handleGlobusAuth(ctx *gin.Context) {
 	ctx.Redirect(http.StatusTemporaryRedirect, redirectUrl)
 }
 
-// Persist the access token on the disk
-func persistAccessToken(collectionID string, token *oauth2.Token) error {
+// Persist a Globus access token on the disk
+func persistToken(collectionID string, token *oauth2.Token, tokenType GlobusTokenType) (string, error) {
 	uid, err := config.GetDaemonUID()
 	if err != nil {
-		return errors.Wrap(err, "failed to persist Globus access token on disk: failed to get uid")
+		return "", errors.Wrapf(err, "failed to persist Globus %s access token on disk: failed to get uid", tokenType)
 	}
 
 	gid, err := config.GetDaemonGID()
 	if err != nil {
-		return errors.Wrap(err, "failed to persist Globus access token on disk: failed to get gid")
+		return "", errors.Wrapf(err, "failed to persist Globus %s access token on disk: failed to get gid", tokenType)
 	}
 	globusFdr := param.Origin_GlobusConfigLocation.GetString()
 	tokBase := filepath.Join(globusFdr, "tokens")
 	if filepath.Clean(tokBase) == "" {
-		return fmt.Errorf("failed to update Globus token: Origin.GlobusTokenLocation is not a valid path: %s", tokBase)
-	}
-	tokFileName := filepath.Join(tokBase, collectionID+GlobusTokenFileExt)
-	tmpTokFile, err := os.CreateTemp(tokBase, collectionID+GlobusTokenFileExt)
-	if err != nil {
-		return errors.Wrap(err, "failed to update Globus token: unable to create a temporary Globus token file")
-	}
-	// We need to change the directory and file permission to XRootD user/group so that it can access the token
-	if err = tmpTokFile.Chown(uid, gid); err != nil {
-		return errors.Wrapf(err, "unable to change the ownership of Globus token file at %s to xrootd daemon", tmpTokFile.Name())
-	}
-	defer tmpTokFile.Close()
-
-	_, err = tmpTokFile.Write([]byte(token.AccessToken + "\n"))
-	if err != nil {
-		return errors.Wrap(err, "failed to update Globus token: unable to write token to the tmp file")
+		return "", fmt.Errorf("failed to update Globus %s token: Origin.GlobusTokenLocation is not a valid path: %s", tokenType, tokBase)
 	}
 
-	if err = tmpTokFile.Sync(); err != nil {
-		return errors.Wrap(err, "failed to update Globus token: unable to flush tmp file to disk")
+	var filename string
+	switch tokenType {
+	case TokenTypeCollection:
+		filename = collectionID + globusTokenFileExt
+	case TokenTypeTransfer:
+		filename = collectionID + globusTransferTokenFileExt
+	default:
+		return "", fmt.Errorf("unknown token type: %s", tokenType)
 	}
 
-	if err := os.Rename(tmpTokFile.Name(), tokFileName); err != nil {
-		return errors.Wrap(err, "failed to update Globus token: unable to rename tmp file to the token file")
+	// collectionID arrives in the OAuth callback's state parameter. The
+	// callback already rejects path-like IDs, but check again here, where the
+	// ID becomes a file name: it must name a file directly inside tokBase.
+	if !filepath.IsLocal(filename) {
+		return "", fmt.Errorf("failed to update Globus %s token: collection ID %q is not a valid file name", tokenType, collectionID)
 	}
-	return nil
+	if filepath.Base(filename) != filename {
+		return "", fmt.Errorf("failed to update Globus %s token: collection ID %q is not a valid file name", tokenType, collectionID)
+	}
+
+	tokFileName := filepath.Join(tokBase, filename)
+	// The token must be owned by the XRootD user/group so that XRootD can read it
+	if err = utils.WriteFileAtomic(tokFileName, []byte(token.AccessToken+"\n"), 0600, utils.WithOwner(uid, gid)); err != nil {
+		return "", errors.Wrapf(err, "failed to update Globus %s token file %s", tokenType, tokFileName)
+	}
+	return tokFileName, nil
 }
 
-// Refresh a Globus OAuth2 token for collection access
+// Refresh a Globus OAuth2 token
 //
-// Returns nil if the token is still valid (expire time > 5min) or the refreshed token.
+// Returns nil if the token is still valid (expire time > 10 min) or the refreshed token.
 // Returns error if any
-func refreshGlobusToken(cid string, token *oauth2.Token) (*oauth2.Token, error) {
+func refreshGlobusToken(cid string, token *oauth2.Token, tokenType GlobusTokenType) (*oauth2.Token, error) {
 	if token == nil {
-		return nil, fmt.Errorf("failed to update Globus token for collection %s: token is nil", cid)
+		return nil, fmt.Errorf("failed to update Globus %s token for collection %s: token is nil", tokenType, cid)
 	}
-	// If token is not expired in the next 5min, return
-	if !token.Expiry.Before(time.Now().Add(5 * time.Minute)) {
+	// If token is not expired in the next 10 min, return
+	if !token.Expiry.Before(time.Now().Add(10 * time.Minute)) {
 		return nil, nil
 	}
 	config, err := GetGlobusOAuthCfg()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get Globus client to update Globus token for collection %s:", cid)
+		return nil, fmt.Errorf("failed to get Globus client to update Globus %s token for collection %s", tokenType, cid)
 	}
 	ts := config.TokenSource(context.Background(), token)
 	newTok, err := ts.Token()
 	if err != nil {
-		return nil, fmt.Errorf("failed to update Globus token for collection %s:", cid)
+		return nil, fmt.Errorf("failed to update Globus %s token for collection %s", tokenType, cid)
 	}
 	// Update access token location with the new token
-	if err := persistAccessToken(cid, token); err != nil {
+	_, err = persistToken(cid, newTok, tokenType)
+	if err != nil {
 		return nil, err
 	}
 
-	if err := updateCollection(cid, &GlobusCollection{RefreshToken: newTok.RefreshToken}); err != nil {
+	// Update the appropriate refresh token in the database
+	var updateData *GlobusCollection
+	switch tokenType {
+	case TokenTypeCollection:
+		updateData = &GlobusCollection{RefreshToken: newTok.RefreshToken}
+	case TokenTypeTransfer:
+		updateData = &GlobusCollection{TransferRefreshToken: newTok.RefreshToken}
+	default:
+		return nil, fmt.Errorf("unknown token type: %s", tokenType)
+	}
+
+	if err := updateCollection(cid, updateData); err != nil {
 		return nil, err
 	}
 

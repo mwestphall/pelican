@@ -74,12 +74,28 @@ func getMetadata() {
 	}
 	oidcMetadata = metadata
 
-	// We don't check if the endpoint(s) are set. Just overwrite to ensure
-	// our default values are not being used if the issuer is not CILogon
-	viper.Set("OIDC.DeviceAuthEndpoint", metadata.DeviceAuthURL)
-	viper.Set("OIDC.TokenEndpoint", metadata.TokenURL)
-	viper.Set("OIDC.UserInfoEndpoint", metadata.UserInfoURL)
-	viper.Set("OIDC.AuthorizationEndpoint", metadata.AuthURL)
+	// Only set endpoints from metadata if they were not explicitly configured by the user.
+	// This allows users to override discovery with explicit endpoint URLs (e.g., for GitHub OAuth2)
+	if !param.OIDC_DeviceAuthEndpoint.IsSet() {
+		if err := param.OIDC_DeviceAuthEndpoint.Set(metadata.DeviceAuthURL); err != nil {
+			log.WithError(err).Warn("Failed to set OIDC.DeviceAuthEndpoint from issuer metadata")
+		}
+	}
+	if !param.OIDC_TokenEndpoint.IsSet() {
+		if err := param.OIDC_TokenEndpoint.Set(metadata.TokenURL); err != nil {
+			log.WithError(err).Warn("Failed to set OIDC.TokenEndpoint from issuer metadata")
+		}
+	}
+	if !param.OIDC_UserInfoEndpoint.IsSet() {
+		if err := param.OIDC_UserInfoEndpoint.Set(metadata.UserInfoURL); err != nil {
+			log.WithError(err).Warn("Failed to set OIDC.UserInfoEndpoint from issuer metadata")
+		}
+	}
+	if !param.OIDC_AuthorizationEndpoint.IsSet() {
+		if err := param.OIDC_AuthorizationEndpoint.Set(metadata.AuthURL); err != nil {
+			log.WithError(err).Warn("Failed to set OIDC.AuthorizationEndpoint from issuer metadata")
+		}
+	}
 }
 
 func getMetadataValue(stringParam param.StringParam) (result string, err error) {
@@ -92,7 +108,7 @@ func getMetadataValue(stringParam param.StringParam) (result string, err error) 
 		if param.OIDC_Issuer.IsSet() {
 			issuerUrl, _ := url.Parse(param.OIDC_Issuer.GetString())
 			if issuerUrl != nil && issuerUrl.Hostname() == "auth.globus.org" && stringParam.GetName() == param.OIDC_DeviceAuthEndpoint.GetName() {
-				log.Warning("You are using Globus as the auth privider. Although it does not support OAuth device flow used by Pelican registry, you may use it for other Pelican servers. OIDC.DeviceAuthEndpoint is set to https://auth.globus.org/")
+				log.Warningf("You are using Globus as the auth provider. Although it does not support OAuth device flow used by Pelican registry, you may use it for other Pelican servers. %s is set to https://auth.globus.org/", param.OIDC_DeviceAuthEndpoint.GetName())
 				result = "https://auth.globus.org/"
 				return
 			}
@@ -100,13 +116,14 @@ func getMetadataValue(stringParam param.StringParam) (result string, err error) 
 
 		if metadataError == nil {
 			err = errors.Errorf("Required OIDC endpoint %s is not set and OIDC discovery at %s doesn't have the endpoint in the metadata. Your authentication server may not support OAuth2 authorization flow that is required by Pelican.",
-				stringParam.GetName(),
+				stringParam,
 				param.OIDC_Issuer.GetString(),
 			)
 		} else {
 			err = errors.Wrapf(metadataError,
-				"Required OIDC endpoint %s is not set and OIDC discovery failed to request metadata from OIDC.Issuer",
-				stringParam.GetName(),
+				"Required OIDC endpoint %s is not set and OIDC discovery failed to request metadata from %s",
+				stringParam,
+				param.OIDC_Issuer,
 			)
 		}
 	}
@@ -114,7 +131,7 @@ func getMetadataValue(stringParam param.StringParam) (result string, err error) 
 }
 
 // Get from the config parameters the OIDC provider
-func GetOIDCProdiver() (pvd OIDCProvider, err error) {
+func GetOIDCProvider() (pvd OIDCProvider, err error) {
 	authURLStr := param.OIDC_AuthorizationEndpoint.GetString()
 	if authURLStr == "" {
 		authURLStr = param.OIDC_Issuer.GetString()
@@ -162,12 +179,21 @@ func GetOIDCAuthorizationEndpoint() (result string, err error) {
 
 func GetOIDCSupportedScopes() (results []string, err error) {
 	onceMetadata.Do(getMetadata)
-	err = metadataError
-	if err != nil {
+	// First check if we have scopes from OIDC discovery metadata
+	if metadataError == nil && len(oidcMetadata.ScopesSupported) > 0 {
+		results = make([]string, len(oidcMetadata.ScopesSupported))
+		copy(results, oidcMetadata.ScopesSupported)
 		return
 	}
-	results = make([]string, len(oidcMetadata.ScopesSupported))
-	copy(results, oidcMetadata.ScopesSupported)
+	// Fall back to explicitly configured OIDC.Scopes (e.g., for OAuth2-only providers like GitHub)
+	configuredScopes := param.OIDC_Scopes.GetStringSlice()
+	if len(configuredScopes) > 0 {
+		results = make([]string, len(configuredScopes))
+		copy(results, configuredScopes)
+		return
+	}
+	// If neither metadata nor explicit config, return the metadata error
+	err = metadataError
 	return
 }
 

@@ -18,17 +18,16 @@
 
 'use client';
 
-import React, { useState, useReducer, useCallback, useMemo } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Box,
-  Typography,
-  FormGroup,
-  FormControlLabel,
-  Switch,
-  Skeleton,
-  Grid,
   Button,
+  FormControlLabel,
+  FormGroup,
+  Grid,
   Snackbar,
+  Switch,
+  Typography,
 } from '@mui/material';
 import { green, grey } from '@mui/material/colors';
 import useSWR from 'swr';
@@ -76,28 +75,36 @@ export function Issuer({ metadata }: { metadata: ParameterMetadataRecord }) {
     return merge(structuredClone(serverConfig), structuredClone(patch));
   }, [serverConfig, patch]);
 
-  const submitPatch = useCallback(async (patch: any) => {
-    setStatus({ message: 'Submitting', severity: 'info' });
+  const submitPatch = useCallback(
+    async (patch: any) => {
+      setStatus({ message: 'Submitting', severity: 'info' });
 
-    try {
-      await submitConfigChange(patch);
-      setStatus(undefined);
-    } catch (e) {
-      setStatus({ message: (e as Error).toString(), severity: 'error' });
-      setPatch({});
-      mutate();
-    }
-  }, []);
+      try {
+        await submitConfigChange(patch);
+        setStatus(undefined);
+      } catch (e) {
+        setStatus({ message: (e as Error).toString(), severity: 'error' });
+        setPatch({});
+        mutate();
+      }
+    },
+    [mutate, setPatch, setStatus]
+  );
 
   return (
     <Box>
       <Grid container>
-        <Grid item xs={12} lg={8}>
+        <Grid
+          size={{
+            xs: 12,
+            lg: 8,
+          }}
+        >
           <Typography variant={'h4'}>Issuer Configuration</Typography>
           <Box my={2}>
             <Typography variant={'body1'}>
-              The origins issuer is responsible for issuing access tokens for
-              the data that it holds.
+              This origin&apos;s issuer creates access tokens for the data it
+              holds.
             </Typography>
           </Box>
           <BooleanToggle

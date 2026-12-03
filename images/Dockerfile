@@ -1,6 +1,6 @@
 # ***************************************************************
 #
-#  Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+#  Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
 #
 #  Licensed under the Apache License, Version 2.0 (the "License"); you
 #  may not use this file except in compliance with the License.  You may
@@ -16,283 +16,792 @@
 #
 # ***************************************************************
 
-ARG BASE_YUM_REPO=release
-ARG BASE_OSG_SERIES=23
+# Throughout the build, we need to refer to the platform that
+# we're building *on* and the platform that we're building *for*.
+# (Docker BuildKit and Go both support cross-compilation.)
+#
+# For quick reference, the relevant build args are commented-out
+# below. They are present in the global scope by default, so they
+# only need to be declared in the build stages that need them.
+#
+# More thorough documentation can be found at:
+#
+#   https://docs.docker.com/reference/dockerfile/#automatic-platform-args-in-the-global-scope
+#
+# ARG BUILDPLATFORM
+# ARG BUILDOS
+# ARG BUILDARCH
+# ARG TARGETPLATFORM
+# ARG TARGETOS
+# ARG TARGETARCH
+
+# For selecting OSG-maintained packages.
+ARG ALMALINUX_TAG=9
 ARG BASE_OS=el9
+ARG OSG_SERIES=25
+ARG OSG_REPO=osg-testing
 
-FROM goreleaser/goreleaser:v1.21.0 AS pelican-build
-ARG IS_NONRELEASE_BUILD="true"
+# For compiling custom/one-off releases of Pelican.
+# (We cannot supply a default value because GoReleaser will use it as-is.)
+ARG GORELEASER_CURRENT_TAG
 
-RUN apk add --update nodejs-current npm
+# For controlling the UID/GID of users in the container images.
+# Note that XRootD's UID and GID here are effectively set in stone
+# because of existing data in the wild that is owned by these IDs.
+ARG PELICAN_USERNAME=pelican
+ARG PELICAN_UID=10941
+ARG PELICAN_GID=10941
+ARG XROOTD_USERNAME=xrootd
+ARG XROOTD_UID=10940
+ARG XROOTD_GID=10940
+ARG TOMCAT_USERNAME=tomcat
+ARG TOMCAT_UID=10443
+ARG TOMCAT_GID=10443
 
-WORKDIR /pelican
+# For controlling how XRootD plugins are installed:
+#
+#   - Set '*_BUILD' to 'true' to build RPMs from source.
+#     Otherwise, the RPMs will be installed from the "usual" repositories.
+#
+#   - Set '*_VER' to the version (tag) to install, without the leading "v".
+#     When building RPMs from source, this may be any commit spec understood
+#     by 'git checkout'.
+#
+#   - Optionally, set '*_RELEASE' to the specific RPM "release" (i.e. build)
+#     when installing from repositories.  These options have no effect when
+#     building from source.
+#
+#     WARNING: When building an RPM from source, the version the built RPM
+#     claims to be will *always* come from the .spec file. The upstream Git
+#     repository must have a correct .spec file, or confusion will ensue.
+ARG LOTMAN_SRC_BUILD=false
+ARG LOTMAN_VER=0.1.0
+ARG LOTMAN_RELEASE=
+# ARG LOTMAN_RELEASE=".osg${OSG_SERIES}.${BASE_OS}"
+# Note: github_scripts/osx_install.sh also (separately) specifies the version to use.
+# Until the two places are programmatically synchronized, please double-check by hand
+# when doing version changes.
+ARG XRDCL_PELICAN_SRC_BUILD=false
+ARG XRDCL_PELICAN_VER=1.8.2
+ARG XRDCL_PELICAN_RELEASE=
+# ARG XRDCL_PELICAN_RELEASE="1.osg${OSG_SERIES}.${BASE_OS}"
+ARG XROOTD_LOTMAN_SRC_BUILD=false
+ARG XROOTD_LOTMAN_VER=0.1.0
+ARG XROOTD_LOTMAN_RELEASE=
+# ARG XROOTD_LOTMAN_RELEASE="1.1.osg${OSG_SERIES}.${BASE_OS}"
+ARG XROOTD_S3_HTTP_SRC_BUILD=false
+ARG XROOTD_S3_HTTP_VER=0.6.9
+ARG XROOTD_S3_HTTP_RELEASE=
+# ARG XROOTD_S3_HTTP_RELEASE=".osg${OSG_SERIES}.${BASE_OS}"
+ARG XRDHTTP_PELICAN_SRC_BUILD=false
+ARG XRDHTTP_PELICAN_VER=0.0.13
+ARG XRDHTTP_PELICAN_RELEASE=
+# ARG XRDHTTP_PELICAN_RELEASE="1.osg${OSG_SERIES}.${BASE_OS}"
+ARG XROOTD_MULTIUSER_SRC_BUILD=false
+ARG XROOTD_MULTIUSER_VER=2.2.1
+ARG XROOTD_MULTIUSER_RELEASE=
+# ARG XROOTD_MULTIUSER_RELEASE="1.1.osg${OSG_SERIES}.${BASE_OS}"
+
+#################################################################
+# Pelican Build Base
+#
+# This stage sets up the infrastructure for building the Pelican
+# binaries. The actual build happens in a later stage because it
+# depends on the target we're building for.
+#################################################################
+FROM --platform=${BUILDPLATFORM} almalinux:${ALMALINUX_TAG} AS pelican-build-base
+ARG BUILDPLATFORM
+ARG BUILDOS
+ARG BUILDARCH
+
+WORKDIR /pelican-build
+RUN --mount=type=bind,source=go.mod,target=/context/go.mod \
+    --mount=type=bind,source=web_ui/frontend/package.json,target=/context/package.json \
+    --mount=type=cache,id=dnf-${BUILDPLATFORM},target=/var/cache/dnf,sharing=locked \
+    <<ENDRUN
+
+  set -eux
+  set -o pipefail
+
+  # Install GoReleaser and other tools.
+
+  cat >/etc/yum.repos.d/goreleaser.repo <<-EOF
+		[goreleaser]
+		name=GoReleaser
+		baseurl=https://repo.goreleaser.com/yum/
+		enabled=1
+		gpgcheck=0
+		exclude=goreleaser-pro
+	EOF
+  dnf install -y goreleaser jq make
+
+  # Install Go.
+  # Use go.mod and the go.dev API to determine the most recent version.
+  # References:
+  #   - https://pkg.go.dev/golang.org/x/website/internal/dl
+  #   - https://github.com/golang/go/issues/34864
+
+  GO_LANG_VER=$(grep -E '^go[[:space:]]*[0-9]+\.[0-9]+' /context/go.mod | grep -oE '[0-9]+\.[0-9]+')
+  GO_TOOLCHAIN_VER=$(curl https://go.dev/dl/?mode=json | jq -r ".[].version | select(startswith(\"go${GO_LANG_VER}\"))" | sort -rV | head -n 1)
+  rm -rf /usr/local/go
+  curl -fSL https://dl.google.com/go/${GO_TOOLCHAIN_VER}.${BUILDOS}-${BUILDARCH}.tar.gz | tar -xz -f - -C /usr/local
+
+  # Install Node.js.
+  #
+  # We use npm to bootstrap the installation of the required Node.js version
+  # and an updated version of npm itself. The `dnf remove` in the middle is to
+  # avoid there being multiple, incompatible versions of npm.
+  #
+  # libatomic is a runtime dependency of the Node.js >= 24 binaries; the
+  # minimal AlmaLinux base image does not include it, so install it explicitly.
+
+  dnf install -y libatomic npm
+  npm install -g n
+  n $(jq < /context/package.json -r .engines.node)
+  dnf remove -y npm
+  npm install -g npm@latest
+  n prune
+
+  # The web UI is built with pnpm. Install the exact version pinned by the
+  # "packageManager" field so this image, CI, and the lockfile all agree.
+  # Corepack used to provide this shim but is no longer bundled with current
+  # Node releases, so install it through npm instead.
+
+  npm install -g "$(jq < /context/package.json -r .packageManager)"
+ENDRUN
+
+# Make sure that the version of Go we just installed comes first.
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+#################################################################
+# Pelican Build
+#
+# This stage builds the Pelican binaries. Later stages should
+# COPY them out as needed.
+#################################################################
+FROM --platform=${BUILDPLATFORM} pelican-build-base AS pelican-build
+ARG TARGETPLATFORM
+ARG TARGETOS
+ARG TARGETARCH
+ARG GORELEASER_CURRENT_TAG
+ARG IS_NONRELEASE_BUILD=true
+
+ENV GORELEASER_CURRENT_TAG=${GORELEASER_CURRENT_TAG}
+ENV GOOS=${TARGETOS}
+ENV GOARCH=${TARGETARCH}
 
 COPY . .
 
-ENV GOOS="linux"
-ENV GOARCH="amd64"
+RUN --mount=type=cache,id=go-cache,target=/root/.cache/go-build,sharing=shared \
+    --mount=type=cache,id=go-mod-cache-${TARGETPLATFORM},target=/root/go,sharing=locked \
+    --mount=type=cache,id=pnpm-store-${TARGETPLATFORM},target=/root/.local/share/pnpm/store,sharing=locked \
+    --mount=type=cache,id=node-modules-${TARGETPLATFORM},target=/pelican-build/web_ui/frontend/node_modules,sharing=locked \
+    --mount=type=cache,id=nextjs-cache-${TARGETPLATFORM},target=/pelican-build/web_ui/frontend/.next/cache,sharing=locked \
+    <<ENDRUN
 
-RUN\
-    if $IS_NONRELEASE_BUILD;\
-        then goreleaser build --clean --snapshot --single-target;\
-    else goreleaser build --clean --single-target;\
-    fi
+  set -eux
+  set -o pipefail
 
-FROM --platform=linux/amd64 hub.opensciencegrid.org/sciauth/scitokens-oauth2-server:release-20231118-1823 AS scitokens-oauth2-server
+  make goreleaser-config
 
-FROM --platform=linux/amd64 opensciencegrid/software-base:$BASE_OSG_SERIES-$BASE_OS-$BASE_YUM_REPO AS dependency-build
+  if ${IS_NONRELEASE_BUILD}; then
+    goreleaser build --id pelican --id pelican-server --clean --single-target --snapshot --config .goreleaser.generated.yml
+  else
+    goreleaser build --id pelican --id pelican-server --clean --single-target --config .goreleaser.generated.yml
+  fi
 
-# Create the xrootd user with a fixed GID/UID
-RUN groupadd -o -g 10940 xrootd
-RUN useradd -o -u 10940 -g 10940 -s /bin/sh xrootd
+  # NOTE (brianaydemir): GoReleaser creates a dist directory whose path
+  # includes the target architecture variant. Unfortunately, Docker does
+  # not seem to reliably set TARGETVARIANT.
+  #
+  # On the assumption that we will never build for multiple variants of
+  # one architecture, we create a symlink to make it easier for later build
+  # stages to COPY files out.
 
-# Install dependencies
-RUN yum -y update \
-    && yum -y --allowerasing --enablerepo osg-testing install tini xrootd xrootd-client xrdcl-http xrootd-server xrootd-scitokens xrootd-voms xrootd-multiuser curl java-17-openjdk-headless \
-    && yum clean all \
-    && rm -rf /var/cache/yum/
+  if [ "$TARGETARCH" = "amd64" ]; then
+    VARIANT="v1"
+  elif [ "$TARGETARCH" = "arm64" ]; then
+    VARIANT="v8.0"
+  fi
+  for dir in ${PWD}/dist/*${TARGETOS}_${TARGETARCH}*; do
+    ln -s ${dir} ${dir%_${VARIANT}}
+  done
+ENDRUN
 
-####
-# Start building xrootd plugins (xrdcl-pelican and s3)
-####
-FROM dependency-build AS xrootd-plugin-builder
-# Install necessary build dependencies
-RUN  yum install -y --enablerepo=osg-testing xrootd-devel xrootd-server-devel xrootd-client-devel curl-devel openssl-devel git cmake3 gcc-c++ sqlite-devel
-
-# The ADD command with a api.github.com URL in the next couple of sections
-# are for cache-hashing of the external repository that we rely on to build
-# the image
-ADD https://api.github.com/repos/PelicanPlatform/xrdcl-pelican/git/refs/heads/main /tmp/hash-xrdcl-pelican
-
-# Install xrdcl-pelican plugin and replace the xrdcl-http plugin
-# Ping the xrdcl-pelican plugin at a specific commit
-RUN \
-    git clone https://github.com/PelicanPlatform/xrdcl-pelican.git && \
-    cd xrdcl-pelican && \
-    git checkout v0.9.4 && \
-    mkdir build && cd build && \
-    cmake -DLIB_INSTALL_DIR=/usr/lib64 -DCMAKE_BUILD_TYPE=RelWithDebInfo .. && \
-    make && make install
-
-ADD https://api.github.com/repos/PelicanPlatform/xrootd-s3-http/git/refs/heads/main /tmp/hash-xrootd-s3-http
-
-# Install the S3 and HTTP server plugins for XRootD. For now we do this from source
-# until we can sort out the RPMs.
-# Ping the http plugin at a specific commit
-RUN \
-    git clone --recurse-submodules https://github.com/PelicanPlatform/xrootd-s3-http.git && \
-    cd xrootd-s3-http && \
-    git checkout v0.1.7 && \
-    mkdir build && cd build && \
-    cmake -DLIB_INSTALL_DIR=/usr/lib64 .. && \
-    make install
-
-ADD https://api.github.com/repos/nlohmann/json/git/refs/heads/master /tmp/hash-json
-ADD https://api.github.com/repos/pboettch/json-schema-validator/git/refs/heads/master /tmp/hash-json
-ADD https://api.github.com/repos/PelicanPlatform/lotman/git/refs/heads/main /tmp/hash-json
-
-# LotMan Installation
-# First install dependencies
-RUN git clone https://github.com/nlohmann/json.git && \
-    cd json && mkdir build && \
-    cd build && cmake .. && \
-    make -j`nproc` install
-RUN git clone https://github.com/pboettch/json-schema-validator.git && \
-    cd json-schema-validator && mkdir build && \
-    cd build && cmake -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_PREFIX=/usr .. && \
-    make -j`nproc` install
-#Finally LotMan proper. For now we do this from source until we can sort out the RPMs.
-#Ping LotMan at a specific commit
-RUN \
-    git clone https://github.com/PelicanPlatform/lotman.git && \
-    cd lotman && \
-    git reset 2dd3738 --hard && \
-    mkdir build && cd build && \
-    # LotMan CMakeLists.txt needs to be updated to use -DLIB_INSTALL_DIR. Issue #6
-    cmake -DCMAKE_INSTALL_PREFIX=/usr .. && \
-    make -j`nproc` install
-
-FROM dependency-build AS final-stage
-
-# Any other yum-installable dependencies that need to be present in the final container
-# should go here. Installation in a previous section will result in the packages being
-# installed only in the intermediate builder containers!
-RUN yum install -y --enablerepo=osg-testing sssd-client
+#################################################################
+# Pelican Software Base
+#
+# This stage should contain setup common to all images that we wish
+# to build (director, registry, origin, cache, etc.).
+#################################################################
+FROM almalinux:${ALMALINUX_TAG} AS pelican-software-base
+ARG TARGETPLATFORM
+ARG BASE_OS
+ARG OSG_SERIES
+ARG PELICAN_USERNAME
+ARG PELICAN_UID
+ARG PELICAN_GID
 
 WORKDIR /pelican
+RUN --mount=type=bind,source=images/pelican.yaml,target=/context/pelican.yaml \
+    --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=locked \
+    <<ENDRUN
 
-####
-# Now, start installing the SciTokens OA4MP server from
-# - https://github.com/scitokens/scitokens-oauth2-server/blob/master/Dockerfile
-####
+  set -eux
+  set -o pipefail
 
-# Download and install tomcat
-RUN useradd -r -s /sbin/nologin tomcat ;\
-    mkdir -p /opt/tomcat ;\
-    curl -s -L https://archive.apache.org/dist/tomcat/tomcat-9/v9.0.83/bin/apache-tomcat-9.0.83.tar.gz | tar -zxf - -C /opt/tomcat --strip-components=1 ;\
-    chgrp -R tomcat /opt/tomcat/conf ;\
-    chmod g+rwx /opt/tomcat/conf ;\
-    chmod g+r /opt/tomcat/conf/* ;\
-    chown -R tomcat /opt/tomcat/logs/ /opt/tomcat/temp/ /opt/tomcat/webapps/ /opt/tomcat/work/ ;\
-    chgrp -R tomcat /opt/tomcat/bin /opt/tomcat/lib ;\
-    chmod g+rwx /opt/tomcat/bin ;\
-    chmod g+r /opt/tomcat/bin/* ;\
-    ln -s /usr/lib64/libapr-1.so.0 /opt/tomcat/lib/libapr-1.so.0
+  # Create a user and group for running Pelican daemons.
 
-RUN \
-    # Create various empty directories needed by the webapp
-    mkdir -p /opt/tomcat/webapps/scitokens-server ;\
-    curl -s -L https://github.com/javaee/javamail/releases/download/JAVAMAIL-1_6_2/javax.mail.jar > /opt/tomcat/lib/javax.mail.jar ;\
-    # Install support for the QDL CLI
-    curl -L -s https://github.com/ncsa/OA4MP/releases/download/v5.3.1/oa2-qdl-installer.jar >/tmp/oa2-qdl-installer.jar ;\
-    java -jar /tmp/oa2-qdl-installer.jar -dir /opt/qdl ;\
-    rm /tmp/oa2-qdl-installer.jar ;\
-    mkdir -p /opt/qdl/var/scripts ;\
-    # Remove the default manager apps and examples -- we don't use these
-    rm -rf /opt/tomcat/webapps/ROOT /opt/tomcat/webapps/docs /opt/tomcat/webapps/examples /opt/tomcat/webapps/host-manager /opt/tomcat/webapps/manager ;\
-    true;
+  groupadd -g ${PELICAN_GID} ${PELICAN_USERNAME}
+  useradd -u ${PELICAN_UID} -g ${PELICAN_GID} -d / -s /sbin/nologin -c "Pelican daemons" ${PELICAN_USERNAME}
 
-# The generate_jwk.sh script is part of the documented bootstrap of the container.
-COPY --from=scitokens-oauth2-server /usr/local/bin/generate_jwk.sh /usr/local/bin/generate_jwk.sh
+  # Create directories for Pelican's configuration files.
 
-# Add other QDL CLI tools and configs
-COPY --from=scitokens-oauth2-server /opt/qdl /opt/qdl
+  mkdir -p /usr/share/pelican/config.d
+  mkdir -p /etc/pelican/config.d
+  cp /context/pelican.yaml /etc/pelican/pelican.yaml
 
-# Add in the tomcat server configuration
-COPY --chown=root:tomcat oa4mp/resources/server.xml /opt/tomcat/conf/server.xml
+  # Throughout this build, we will have Docker's build process cache dnf's
+  # cache directory, so that we can not include it in any final images and
+  # also not incur the penalty of constantly re-pulling repo metadata.
+  #
+  # We configure dnf to expire metadata after 30min so that any build that
+  # is triggered uses relatively up-to-date metadata.
 
-# Copy over the OA4MP webapp.
-COPY --from=scitokens-oauth2-server --chown=tomcat:tomcat /opt/tomcat/webapps/scitokens-server/ /opt/tomcat/webapps/scitokens-server/
-COPY --from=scitokens-oauth2-server --chown=tomcat:tomcat /opt/scitokens-server/ /opt/scitokens-server/
+  printf '%s\n' "metadata_expire=1800" >> /etc/dnf/dnf.conf
 
-# The security constraint line forces a redirect to HTTPS (which we aren't using)
-RUN sed 's/<security-constraint>/<!--&/; s/\/security-constraint>/&-->/;' /opt/scitokens-server/web.xml > /opt/tomcat/webapps/scitokens-server/WEB-INF/web.xml
+  # Install OSG's yum repositories (https://osg-htc.org/docs/common/yum/).
 
-ENV JAVA_HOME=/usr/lib/jvm/jre \
-    CATALINA_PID=/opt/tomcat/temp/tomcat.pid \
-    CATALINA_HOME=/opt/tomcat \
-    CATALINA_BASE=/opt/tomcat \
-    CATALINA_OPTS="-Xms512M -Xmx1024M -server -XX:+UseParallelGC" \
-    JAVA_OPTS="-Djava.awt.headless=true -Djava.security.egd=file:/dev/./urandom -Djava.library.path=/opt/tomcat/lib" \
-    ST_HOME="/opt/scitokens-server" \
-    QDL_HOME="/opt/qdl" \
-    PATH="${ST_HOME}/bin:${QDL_HOME}/bin:${PATH}"
+  dnf install -y \
+    epel-release \
+    yum-utils \
+    https://repo.osg-htc.org/osg/${OSG_SERIES}-main/osg-${OSG_SERIES}-main-${BASE_OS}-release-latest.rpm
+  crb enable
+  yum-config-manager --setopt=install_weak_deps=False --save
 
-# Copy xrdcl-pelican plugin config
-COPY --from=xrootd-plugin-builder /usr/local/etc/xrootd/client.plugins.d/pelican-plugin.conf /etc/xrootd/client.plugins.d/pelican-plugin.conf
-# Remove http plugin to use pelican plugin
-RUN rm -f /etc/xrootd/client.plugins.d/xrdcl-http-plugin.conf
+  # Install common software.
 
-# Copy built s3 plugin library and xrdcl-pelican plugin library from build
-COPY --from=xrootd-plugin-builder /usr/lib64/libXrdS3-5.so /usr/lib64/libXrdHTTPServer-5.so /usr/lib64/libXrdClPelican-5.so \
-    /usr/lib64/libLotMan.so /usr/lib64/
+  # NOTE: libatomic is a runtime dependency of the Node.js >= 24 binaries.
+  # It is needed both by the Node.js that later stages install via `n` and by
+  # the Node.js that `actions/setup-node` downloads when CI jobs run inside
+  # images derived from this base. Installing it here covers every descendant
+  # image (test, dev, origin, cache, central services).
+  dnf install -y \
+    'dnf-command(versionlock)' \
+    jq \
+    less \
+    libatomic \
+    osg-ca-certs \
+    procps \
+    psmisc \
+    python3-pip \
+    sqlite \
+    tini \
+    unzip
+ENDRUN
 
-# Copy the nlohmann json headers
-COPY --from=xrootd-plugin-builder /usr/include/nlohmann /usr/include/nlohmann
-# Copy the JSON schema validator library
-COPY --from=xrootd-plugin-builder /usr/lib64/libnlohmann_json_schema_validator.a /usr/lib64/
+#################################################################
+# XRootD Software Init
+#
+# This stage adds the core of the XRootD installation, i.e.,
+# everything that should be installed from an existing RPM.
+#################################################################
+FROM pelican-software-base AS xrootd-software-init
+ARG TARGETPLATFORM
+ARG TARGETARCH
+ARG BASE_OS
+ARG OSG_SERIES
+ARG OSG_REPO
+ARG XROOTD_USERNAME
+ARG XROOTD_UID
+ARG XROOTD_GID
 
+# Pin the version of XRootD to ensure consistency across all installations.
+# We install from the selected OSG repo and pin the version.
+# NOTE: If you update this version, you must also update the version in
+# github_scripts/osx_install.sh.
+ARG XROOTD_VER="5.9.7"
+ARG XROOTD_RELEASE="1.2.osg${OSG_SERIES}.${BASE_OS}"
+
+# The packages need to be installed in a single dnf command in
+# order to avoid unresolvable dependencies.
+RUN --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=locked <<ENDRUN
+  set -eux
+  set -o pipefail
+
+  # Create a user and group for running XRootD daemons.
+
+  groupadd -g ${XROOTD_GID} ${XROOTD_USERNAME}
+  useradd -u ${XROOTD_UID} -g ${XROOTD_GID} -d / -s /sbin/nologin -c "XRootD daemons" ${XROOTD_USERNAME}
+
+  # NOTE: The `devel` packages are not necessary for any production
+  # container images, but including them here means we that don't need to
+  # duplicate all this logic when building other stages and images.
+
+  PACKAGES="\
+    xrootd \
+    xrootd-libs \
+    xrootd-client \
+    xrootd-client-libs \
+    xrootd-server \
+    xrootd-server-libs \
+    xrootd-scitokens \
+    xrootd-selinux \
+    xrootd-voms \
+    xrdcl-http \
+    \
+    xrootd-devel \
+    xrootd-client-devel \
+    xrootd-private-devel \
+    xrootd-server-devel \
+    "
+
+  # Build pinned package names (NVR format) from XRootD version and release.
+  package_names=()
+
+  for package in ${PACKAGES}; do
+    package_names+=(${package}-${XROOTD_VER}-${XROOTD_RELEASE})
+  done
+
+  # Install the pinned packages
+  dnf install -y --enablerepo=${OSG_REPO} "${package_names[@]}"
+
+  # Pelican is sensitive to the exact XRootD version that is
+  # installed, so having just installed a specific set of packages,
+  # prevent other packages from changing them via dependencies.
+
+  dnf versionlock "xrootd*"
+
+  # Install PKCS#11 dependencies required by XRootD when Server.EnablePKCS11 is
+  # enabled. These packages provide the OpenSSL 3.x provider and the p11-kit
+  # Unix-socket server that Pelican's p11proxy communicates with.
+
+  dnf install -y p11-kit-server pkcs11-provider
+ENDRUN
+
+#################################################################
+# XRootD Build
+#
+# This stage builds XRootD components from source.
+#################################################################
+FROM xrootd-software-init AS xrootd-build
+ARG LOTMAN_SRC_BUILD
+ARG LOTMAN_VER
+ARG XRDCL_PELICAN_SRC_BUILD
+ARG XRDCL_PELICAN_VER
+ARG XRDHTTP_PELICAN_SRC_BUILD
+ARG XRDHTTP_PELICAN_VER
+ARG XROOTD_LOTMAN_SRC_BUILD
+ARG XROOTD_LOTMAN_VER
+ARG XROOTD_S3_HTTP_SRC_BUILD
+ARG XROOTD_S3_HTTP_VER
+ARG XROOTD_MULTIUSER_SRC_BUILD
+ARG XROOTD_MULTIUSER_VER
+ARG OSG_REPO
+
+WORKDIR /xrootd-build
+
+RUN --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=locked <<ENDRUN
+  set -eux
+  set -o pipefail
+
+  # Install the build requirements only if we actually need them, so that we
+  # don't slow down the overall build unnecessarily.
+
+  have_requirements=false
+
+  install_requirements() {
+    if ! ${have_requirements}; then
+      # nlohmann-json-devel and json-schema-validator-devel come from the
+      # OSG repos.
+      dnf install -y --enablerepo=${OSG_REPO} \
+            cmake3 \
+            gcc-c++ \
+            git \
+            rpmdevtools \
+            systemd \
+            \
+            curl-devel \
+            libcap-devel \
+            libuuid-devel \
+            openssl-devel \
+            sqlite-devel \
+            tinyxml2-devel \
+            zlib-devel \
+            \
+            json-schema-validator-devel \
+            nlohmann-json-devel
+    fi
+    have_requirements=true
+  }
+
+  # The implementation and use of `run_task` is made possible by bash's
+  # "indirect expansion" feature, and an assumption that all of the relevant
+  # GitHub repositories are laid out similarly.
+  #
+  # References:
+  #   - https://www.gnu.org/software/bash/manual/html_node/Shell-Parameter-Expansion.html
+  #   - https://unix.stackexchange.com/a/718622
+
+  run_task() {
+    local ARG=$1
+    local PROJECT=$2
+    local REPO=$3
+
+    local SRC_BUILD=${ARG}_SRC_BUILD
+    local VER=${ARG}_VER
+
+    if ${!SRC_BUILD}; then
+      install_requirements
+      git clone https://github.com/${PROJECT}/${REPO}.git ${REPO}
+      (
+        # Use a subshell to scope the `cd` below to this `run_task` invocation.
+        cd ${REPO}
+        if [[ ${!VER} =~ "." ]]; then
+          git checkout v${!VER}
+        else
+          git checkout ${!VER}
+        fi
+        rpmbuild -bb --build-in-place --define '_topdir /xrootd-build' rpm/${REPO}.spec
+      )
+      # Install the package in case its a dependency of a later package.
+      dnf install -y /xrootd-build/RPMS/*/${REPO}-*.rpm
+    fi
+  }
+
+  run_task  LOTMAN            PelicanPlatform  lotman
+  run_task  XRDCL_PELICAN     PelicanPlatform  xrdcl-pelican
+  run_task  XRDHTTP_PELICAN   PelicanPlatform  xrdhttp-pelican
+  run_task  XROOTD_LOTMAN     PelicanPlatform  xrootd-lotman
+  run_task  XROOTD_S3_HTTP    PelicanPlatform  xrootd-s3-http
+  run_task  XROOTD_MULTIUSER  opensciencegrid  xrootd-multiuser
+ENDRUN
+
+#################################################################
+# XRootD Software Base
+#
+# This stage assembles together a complete XRootD installation
+# for Pelican. In the name of simplicity, it includes both plugins
+# for running an origin and plugins for running a cache.
+#################################################################
+FROM xrootd-software-init AS xrootd-software-base
+ARG TARGETARCH
+ARG LOTMAN_SRC_BUILD
+ARG LOTMAN_VER
+ARG LOTMAN_RELEASE
+ARG XRDCL_PELICAN_SRC_BUILD
+ARG XRDCL_PELICAN_VER
+ARG XRDCL_PELICAN_RELEASE
+ARG XRDHTTP_PELICAN_SRC_BUILD
+ARG XRDHTTP_PELICAN_VER
+ARG XRDHTTP_PELICAN_RELEASE
+ARG XROOTD_LOTMAN_SRC_BUILD
+ARG XROOTD_LOTMAN_VER
+ARG XROOTD_LOTMAN_RELEASE
+ARG XROOTD_S3_HTTP_SRC_BUILD
+ARG XROOTD_S3_HTTP_VER
+ARG XROOTD_S3_HTTP_RELEASE
+ARG XROOTD_MULTIUSER_SRC_BUILD
+ARG XROOTD_MULTIUSER_VER
+ARG XROOTD_MULTIUSER_RELEASE
+ARG OSG_REPO
+
+RUN --mount=type=bind,from=xrootd-build,source=/xrootd-build,target=/xrootd-build \
+    --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=locked \
+    <<ENDRUN
+
+  set -eux
+  set -o pipefail
+
+  # NOTE: We include the `PROJECT` parameter here, even thought it is not
+  # used, in order to maintain symmetry with the xrootd-build stage above.
+
+  run_task() {
+    local ARG=$1
+    local PROJECT=$2
+    local REPO=$3
+
+    local SRC_BUILD=${ARG}_SRC_BUILD
+    local VER=${ARG}_VER
+    local RELEASE=${ARG}_RELEASE
+
+    if ${!SRC_BUILD}; then
+      dnf install -y /xrootd-build/RPMS/*/${REPO}-*.rpm
+    elif [ -n "${!RELEASE-}" ]; then
+      dnf install -y --enablerepo=epel-testing --enablerepo=${OSG_REPO} ${REPO}-${!VER}-${!RELEASE}
+    else
+      # Non-release builds always install from osg-development -
+      # these are the "hot-off-the-press" builds of software.
+      # We _also_ need to enable osg-testing, because osg-development
+      # only has the latest version of each package (and we may have an
+      # older one pinned).
+      dnf install -y --enablerepo=epel-testing --enablerepo=osg-development --enablerepo=osg-testing ${REPO}-${!VER}
+    fi
+  }
+
+  run_task  LOTMAN           PelicanPlatform  lotman
+  run_task  XRDCL_PELICAN    PelicanPlatform  xrdcl-pelican
+  run_task  XRDHTTP_PELICAN  PelicanPlatform  xrdhttp-pelican
+  run_task  XROOTD_LOTMAN    PelicanPlatform  xrootd-lotman
+  run_task  XROOTD_S3_HTTP   PelicanPlatform  xrootd-s3-http
+  run_task  XROOTD_MULTIUSER opensciencegrid  xrootd-multiuser
+
+  # Configure XRootD to use the Pelican plugin.
+  rm -f /etc/xrootd/client.plugins.d/xrdcl-http-plugin.conf
+ENDRUN
+
+#################################################################
+# Origin Software Base
+#
+# This stage assembles together everything needed to run a Pelican
+# origin, except for the `pelican` binary itself.
+#################################################################
+FROM xrootd-software-base AS origin-software-base
+ARG TARGETPLATFORM
+
+RUN --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=locked \
+    <<ENDRUN
+
+  set -eux
+  set -o pipefail
+
+  # Some XRootD multi-user setups require sssd-client.
+  dnf install -y sssd-client
+ENDRUN
+
+#################################################################
+# Pelican Client
+#################################################################
+FROM gcr.io/distroless/static-debian13:nonroot AS client
+ARG TARGETOS TARGETARCH
+COPY --from=pelican-build /pelican-build/dist/pelican_${TARGETOS}_${TARGETARCH}/pelican /bin/pelican
+ENTRYPOINT ["/bin/pelican"]
+
+#################################################################
+# Pelican Director and Registry (a.k.a. the Central Services)
+#################################################################
+FROM pelican-software-base AS central-services-base
+ARG TARGETOS TARGETARCH
+COPY --from=pelican-build /pelican-build/dist/pelican-server_${TARGETOS}_${TARGETARCH}/pelican-server /usr/local/sbin/pelican-server
+COPY --from=pelican-build /pelican-build/dist/pelican_${TARGETOS}_${TARGETARCH}/pelican /usr/local/bin/pelican
 COPY images/entrypoint.sh /entrypoint.sh
 
-# Copy here to reduce dependency on the pelican-build stage in the final-stage and x-base stage
-COPY --from=pelican-build /pelican/dist/pelican_linux_amd64_v1/pelican /pelican/pelican
-COPY --from=pelican-build /pelican/dist/pelican_linux_amd64_v1/pelican /pelican/osdf
-RUN chmod +x /pelican/pelican \
-    && chmod +x /pelican/osdf \
-    && chmod +x /entrypoint.sh
+FROM central-services-base AS director
+RUN python3 -m pip install --no-cache-dir geoip2
+COPY scripts/geoquery.py /usr/local/sbin/geoquery
+ENTRYPOINT ["/entrypoint.sh", "pelican-server", "director"]
+CMD ["serve"]
 
-######################
-# Pelican base stage #
-######################
-FROM final-stage AS pelican-base
+FROM director AS osdf-director
+RUN ln -s pelican-server /usr/local/sbin/osdf-server && \
+    ln -s pelican /usr/local/bin/osdf
+ENTRYPOINT ["/entrypoint.sh", "osdf-server", "director"]
+CMD ["serve"]
 
-RUN rm -rf /pelican/osdf
+FROM central-services-base AS registry
+ENTRYPOINT ["/entrypoint.sh", "pelican-server", "registry"]
+CMD ["serve"]
 
-######################
-# OSDF base stage #
-######################
-FROM final-stage AS osdf-base
+FROM registry AS osdf-registry
+RUN ln -s pelican-server /usr/local/sbin/osdf-server && \
+    ln -s pelican /usr/local/bin/osdf
+ENTRYPOINT ["/entrypoint.sh", "osdf-server", "registry"]
+CMD ["serve"]
 
-RUN rm -rf /pelican/pelican
+#################################################################
+# Pelican Origin
+#################################################################
+FROM origin-software-base AS origin
+ARG TARGETOS TARGETARCH
+COPY --from=pelican-build /pelican-build/dist/pelican-server_${TARGETOS}_${TARGETARCH}/pelican-server /usr/local/sbin/pelican-server
+COPY --from=pelican-build /pelican-build/dist/pelican_${TARGETOS}_${TARGETARCH}/pelican /usr/local/bin/pelican
+COPY images/entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh", "pelican-server", "origin"]
+CMD ["serve"]
 
-####################
-# pelican/cache    #
-####################
+FROM origin AS osdf-origin
+RUN ln -s pelican-server /usr/local/sbin/osdf-server && \
+    ln -s pelican /usr/local/bin/osdf
+ENTRYPOINT ["/entrypoint.sh", "osdf-server", "origin"]
+CMD ["serve"]
 
-FROM pelican-base AS cache
+#################################################################
+# Pelican Cache
+#################################################################
+FROM xrootd-software-base AS cache
+ARG TARGETOS TARGETARCH
+COPY --from=pelican-build /pelican-build/dist/pelican-server_${TARGETOS}_${TARGETARCH}/pelican-server /usr/local/sbin/pelican-server
+COPY --from=pelican-build /pelican-build/dist/pelican_${TARGETOS}_${TARGETARCH}/pelican /usr/local/bin/pelican
+COPY images/entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh", "pelican-server", "cache"]
+CMD ["serve"]
 
-ENTRYPOINT [ "/entrypoint.sh", "pelican", "cache"]
-CMD [ "serve" ]
+FROM cache AS osdf-cache
+RUN ln -s pelican-server /usr/local/sbin/osdf-server && \
+    ln -s pelican /usr/local/bin/osdf
+ENTRYPOINT ["/entrypoint.sh", "osdf-server", "cache"]
+CMD ["serve"]
 
-####################
-# pelican/origin   #
-####################
+#################################################################
+# Testing Environment
+#
+# This container is for use in GitHub Actions workflows and should
+# contain all of Pelican's runtime dependencies. It also contains
+# additional packages that are needed for various test cases and that
+# can reasonably be baked into the container.
+#################################################################
+FROM origin-software-base AS pelican-test
+ARG TARGETPLATFORM
+ARG TARGETOS
+ARG TARGETARCH
 
-FROM pelican-base AS origin
+RUN --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=locked <<ENDRUN
+  set -eux
+  set -o pipefail
 
-ENTRYPOINT [ "/entrypoint.sh" ,"pelican", "origin"]
-CMD [ "serve" ]
+  # Install packages for building and testing Pelican.
+  # Go's race detector (-race) requires gcc.
+  # GitHub Actions's caching infrastructure uses zstd.
+  dnf install -y gcc git make zstd
 
-####################
-# pelican/director #
-####################
+  # Install HTCondor for integration tests, but forcibly remove any
+  # Pelican packages it pulls in so that there is zero chance tests are
+  # run using the wrong binary.
+  #
+  # Checked per package rather than removed blind: condor no longer
+  # depends on these, so `rpm -e` on the whole list aborts the build
+  # under `set -e` with "package pelican is not installed". Removal
+  # itself is still allowed to fail loudly.
+  dnf install -y --enablerepo=${OSG_REPO} condor
+  for pkg in pelican pelican-osdf-compat; do
+    if rpm -q "${pkg}" >/dev/null 2>&1; then
+      rpm -e --nodeps "${pkg}"
+    fi
+  done
 
-FROM pelican-base AS director
+  # Add some normal user accounts for testing.
+  # The inspiration for their names: https://en.wikipedia.org/wiki/Alice_and_Bob#Cast_of_characters.
+  for name in alice bob carol dave; do
+    useradd -m -s /bin/bash -c "Someone who would like to test Pelican" ${name}
+  done
 
-ENTRYPOINT [ "/entrypoint.sh" ,"pelican", "director"]
-CMD [ "serve" ]
+  # A shared group for testing secondary-group access.
+  # alice is a member; bob is intentionally not.
+  groupadd pelican_shared
+  usermod -aG pelican_shared alice
+ENDRUN
 
-####################
-# pelican/registry #
-####################
+#################################################################
+# Development Environment
+#
+# This container should contain all of Pelican's dependencies,
+# both run-time and development-time. Because it is intended for
+# development, it does not need Pelican itself.
+#################################################################
+FROM pelican-test AS pelican-dev
+ARG TARGETPLATFORM
+ARG TARGETOS
+ARG TARGETARCH
 
-FROM pelican-base AS registry
+RUN --mount=type=bind,source=go.mod,target=/context/go.mod \
+    --mount=type=bind,source=web_ui/frontend/package.json,target=/context/package.json \
+    --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=locked \
+    <<ENDRUN
 
-ENTRYPOINT [ "/entrypoint.sh" ,"pelican", "registry"]
-CMD [ "serve" ]
+  set -eux
+  set -o pipefail
 
-####################################
-# OSDF                             #
-####################################
+  # Install GoReleaser and other tools.
 
-####################
-# osdf/cache       #
-####################
+  cat >/etc/yum.repos.d/goreleaser.repo <<-EOF
+		[goreleaser]
+		name=GoReleaser
+		baseurl=https://repo.goreleaser.com/yum/
+		enabled=1
+		gpgcheck=0
+		exclude=goreleaser-pro
+	EOF
+  dnf install -y goreleaser jq make
 
-FROM osdf-base AS osdf-cache
+  # Install Go.
+  # Use go.mod and the go.dev API to determine the most recent version.
+  # References:
+  #   - https://pkg.go.dev/golang.org/x/website/internal/dl
+  #   - https://github.com/golang/go/issues/34864
 
-ENTRYPOINT [ "/entrypoint.sh" ,"osdf", "cache"]
-CMD [ "serve" ]
+  GO_LANG_VER=$(grep -E '^go[[:space:]]*[0-9]+\.[0-9]+' /context/go.mod | grep -oE '[0-9]+\.[0-9]+')
+  GO_TOOLCHAIN_VER=$(curl https://go.dev/dl/?mode=json | jq -r ".[].version | select(startswith(\"go${GO_LANG_VER}\"))" | sort -rV | head -n 1)
+  rm -rf /usr/local/go
+  curl -fSL https://dl.google.com/go/${GO_TOOLCHAIN_VER}.${TARGETOS}-${TARGETARCH}.tar.gz | tar -xz -f - -C /usr/local
 
-####################
-# osdf/origin      #
-####################
+  # Install Node.js.
+  #
+  # We use npm to bootstrap the installation of the required Node.js version
+  # and an updated version of npm itself. The `dnf remove` in the middle is to
+  # avoid there being multiple, incompatible versions of npm.
+  # (libatomic, a runtime dependency of Node.js >= 24, is inherited from
+  # pelican-software-base.)
 
-FROM osdf-base AS osdf-origin
+  dnf install -y npm
+  npm install -g n
+  n $(jq < /context/package.json -r .engines.node)
+  dnf remove -y npm
+  npm install -g npm@latest
+  n prune
 
-# Add support for SSSD
-# sssd UID must match between the origin and SSSD sidecar containers
-RUN groupadd -r -g 990 sssd \
-    && useradd -r -g sssd -u 990 -d / -s /usr/sbin/nologin -c "System user for sssd" sssd
+  # The web UI is built with pnpm. Install the exact version pinned by the
+  # "packageManager" field so this image, CI, and the lockfile all agree.
+  # Corepack used to provide this shim but is no longer bundled with current
+  # Node releases, so install it through npm instead.
 
-ENTRYPOINT [ "/entrypoint.sh" ,"osdf", "origin"]
-CMD [ "serve" ]
+  npm install -g "$(jq < /context/package.json -r .packageManager)"
 
-####################
-# osdf/director    #
-####################
+  # Install gotestsum for better test output formatting.
+  # Make a copy of the binary so that non-root users can use it.
 
-FROM osdf-base AS osdf-director
+  /usr/local/go/bin/go install gotest.tools/gotestsum@latest
+  cp ~/go/bin/gotestsum /usr/local/bin/gotestsum
 
-ENTRYPOINT [ "/entrypoint.sh" ,"osdf", "director"]
-CMD [ "serve" ]
+  # Install a kitchen sink's worth of development tools and libraries.
+  # nlohmann-json-devel and json-schema-validator-devel come from the
+  # OSG repos.
 
+  dnf install -y --enablerepo=${OSG_REPO} \
+        cmake3 \
+        delve \
+        docker \
+        gdb \
+        gcc-c++ \
+        graphviz \
+        nano \
+        python3.13 \
+        python3.13-pip \
+        systemd \
+        valgrind \
+        vim \
+        \
+        curl-devel \
+        gtest-devel \
+        libcap-devel \
+        libuuid-devel \
+        openssl-devel \
+        python3.13-devel \
+        sqlite-devel \
+        tinyxml2-devel \
+        zlib-devel \
+        \
+        json-schema-validator-devel \
+        nlohmann-json-devel
+ENDRUN
 
-####################
-# osdf/registry    #
-####################
+# Make sure that the version of Go we just installed comes first.
+ENV PATH="/usr/local/go/bin:${PATH}"
 
-FROM osdf-base AS osdf-registry
+# Suppress Git's "dubious ownership" warning.
+ENV GOFLAGS="-buildvcs=false"
 
-ENTRYPOINT [ "/entrypoint.sh" ,"osdf", "registry"]
-CMD [ "serve" ]
+RUN python3.13 -m pip --no-cache-dir install pre-commit
+COPY images/dev-config.yaml /etc/pelican/pelican.yaml
+WORKDIR /app
+COPY ./images/dev-container-entrypoint.sh /dev-container-entrypoint.sh
+ENTRYPOINT ["/dev-container-entrypoint.sh"]

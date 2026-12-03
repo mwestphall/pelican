@@ -31,6 +31,9 @@ import (
 	gormlog "github.com/thomas-tacquet/gormv2-logrus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+
+	"github.com/pelicanplatform/pelican/config"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 )
 
 func InitSQLiteDB(dbPath string) (*gorm.DB, error) {
@@ -49,9 +52,9 @@ func InitSQLiteDB(dbPath string) (*gorm.DB, error) {
 		dbPath += ".sqlite"
 	}
 
-	dbName := dbPath + "?_busy_timeout=5000&_journal_mode=WAL"
+	dbName := dbutils.SQLiteDSN(dbPath)
 
-	globalLogLevel := log.GetLevel()
+	globalLogLevel := config.GetEffectiveLogLevel()
 	var ormLevel logger.LogLevel
 	if globalLogLevel == log.DebugLevel || globalLogLevel == log.TraceLevel || globalLogLevel == log.InfoLevel {
 		ormLevel = logger.Info

@@ -18,7 +18,7 @@
 
 'use client';
 
-import { Box, Grid, Collapse, Alert, Skeleton } from '@mui/material';
+import { Grid } from '@mui/material';
 import React, { useContext, useEffect, useState } from 'react';
 import Form from '@/app/registry/components/Form';
 import AuthenticatedContent from '@/components/layout/AuthenticatedContent';
@@ -48,12 +48,18 @@ const PostPage = ({ update }: NamespaceFormPage) => {
         }
       }
     })();
-  }, []);
+  }, [dispatch]);
 
   return (
     <AuthenticatedContent redirect={true} boxProps={{ width: '100%' }}>
       <Grid container spacing={2}>
-        <Grid item xs={12} lg={7} justifyContent={'space-between'}>
+        <Grid
+          justifyContent={'space-between'}
+          size={{
+            xs: 12,
+            lg: 7,
+          }}
+        >
           <Form
             onSubmit={async (namespace) => {
               await alertOnError(
@@ -65,7 +71,11 @@ const PostPage = ({ update }: NamespaceFormPage) => {
             }}
           />
         </Grid>
-        <Grid item lg={2}></Grid>
+        <Grid
+          size={{
+            lg: 2,
+          }}
+        ></Grid>
       </Grid>
     </AuthenticatedContent>
   );

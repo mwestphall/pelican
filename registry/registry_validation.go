@@ -55,7 +55,7 @@ func validatePrefix(nspath string) (string, error) {
 	result := ""
 	for _, component := range components {
 		if len(component) == 0 {
-			continue
+			continue // This can remove the trailing '/' in nspath
 		} else if component == "." {
 			return "", errors.New("Path component cannot be '.'")
 		} else if component == ".." {
@@ -161,21 +161,18 @@ func validateJwks(jwksStr string) (jwk.Key, error) {
 		// Let's check that we can convert to JSON and get the right thing...
 		jsonbuf, err := json.Marshal(clientJwks)
 		if err != nil {
-			return nil, errors.Wrap(err, "failed to marshal the reuqest pubKey's keyset into JSON")
+			return nil, errors.Wrap(err, "failed to marshal the request pubKey's keyset into JSON")
 		}
 		log.Debugln("Client JWKS as seen by the registry server:", string(jsonbuf))
 	}
 
-	/*
-	 * TODO: This section makes the assumption that the incoming jwks only contains a single
-	 *       key, a property that is enforced by the client at the origin. Eventually we need
-	 *       to support the addition of other keys in the jwks stored for the origin. There is
-	 *       a similar TODO listed in client_commands.go, as the choices made there mirror the
-	 *       choices made here.
-	 */
+	// The submitted JWKS may contain multiple keys, but we force the client to
+	// place the key it used to sign the key-sign challenge at index 0. We verify
+	// proof-of-possession against that key; any remaining keys are recorded as
+	// additional valid issuer keys for the namespace.
 	key, exists := clientJwks.Key(0)
 	if !exists {
-		return nil, errors.New("There was no key at index 0 in the reuqest pubKey's JWKS. Something is wrong")
+		return nil, errors.New("There was no key at index 0 in the request pubKey's JWKS. Something is wrong")
 	}
 	return key, nil
 }
@@ -202,7 +199,7 @@ func validateInstitution(instID string) (bool, error) {
 		} else {
 			insts, err := getCachedOptions(instUrl, instUrlTTL)
 			if err != nil {
-				return false, errors.Wrap(err, "Error fetching instituions from TTL cache")
+				return false, errors.Wrap(err, "Error fetching institutions from TTL cache")
 			}
 			for _, availableInst := range insts {
 				// We required full equality, as we expect the value is from the institution API

@@ -1,9 +1,8 @@
 import React, { useCallback } from 'react';
-import { Box, Button, TextField } from '@mui/material';
+import { Box, Button } from '@mui/material';
 
 import {
   FormProps,
-  Action,
   IPMapping,
   IPMappingFine,
   StringField,
@@ -53,7 +52,7 @@ const IPMappingForm = ({ onSubmit, value }: FormProps<IPMapping>) => {
     } else {
       onSubmit(ipMapping);
     }
-  }, [ipMapping]);
+  }, [ipMapping, onSubmit]);
 
   return (
     <>

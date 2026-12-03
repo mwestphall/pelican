@@ -29,9 +29,12 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/director"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/web_ui"
 )
 
 func DirectorServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group) error {
@@ -39,18 +42,25 @@ func DirectorServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group
 	log.Info("Initializing Director GeoIP database...")
 	director.InitializeGeoIPDB(ctx)
 
-	if err := director.InitializeDB(); err != nil {
-		return errors.Wrap(err, "failed to initialize director sqlite database")
+	if err := database.InitServerDatabase(server_structs.DirectorType); err != nil {
+		return errors.Wrap(err, "failed to initialize server database")
 	}
-	director.ConfigFilterdServers()
+
+	director.ConfigFilteredServers()
 
 	director.LaunchTTLCache(ctx, egrp)
 
 	director.LaunchMapMetrics(ctx, egrp)
 
-	director.ConfigFilterdServers()
+	director.ConfigFilteredServers()
+
+	director.PeriodicFedDowntimeReload(ctx, egrp)
 
 	director.LaunchServerIOQuery(ctx, egrp)
+
+	director.LaunchRegistryPeriodicQuery(ctx, egrp)
+
+	director.LaunchMetadataComparisonLoop(ctx, egrp)
 
 	if config.GetPreferredPrefix() == config.OsdfPrefix {
 		metrics.SetComponentHealthStatus(metrics.DirectorRegistry_Topology, metrics.StatusWarning, "Start requesting from topology, status unknown")
@@ -78,8 +88,9 @@ func DirectorServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group
 			return errors.Wrap(err, "invalid URL for Director.SupportContactUrl")
 		}
 	}
-	rootGroup := engine.Group("/")
+	rootGroup := engine.Group("/", web_ui.ServerHeaderMiddleware)
 	director.RegisterDirectorOIDCAPI(rootGroup)
+	director.RegisterFedMetadata(rootGroup)
 	director.RegisterDirectorWebAPI(rootGroup)
 	engine.Use(director.ShortcutMiddleware(defaultResponse))
 	director.RegisterDirectorAPI(ctx, rootGroup)

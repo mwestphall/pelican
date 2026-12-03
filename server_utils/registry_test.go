@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -21,42 +21,44 @@ package server_utils
 import (
 	"testing"
 
-	"github.com/spf13/viper"
+	"github.com/pelicanplatform/pelican/param"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/test_utils"
+	"github.com/pelicanplatform/pelican/utils/registry_jwks"
 )
 
 func TestGetNSIssuerURL(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ResetTestState()
-	viper.Set("ConfigDir", t.TempDir())
-	config.InitConfig()
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
 	require.NoError(t, config.InitClient())
 
-	viper.Set("Federation.RegistryUrl", "https://registry.com:8446")
-	url, err := GetNSIssuerURL("/test-prefix")
+	require.NoError(t, param.Set(param.Federation_RegistryUrl, "https://registry.com:8446"))
+	url, err := registry_jwks.GetNSIssuerURL("/test-prefix")
 	assert.Equal(t, nil, err)
 	assert.Equal(t, "https://registry.com:8446/api/v1.0/registry/test-prefix", url)
 	ResetTestState()
 }
 
 func TestGetJWKSURLFromIssuerURL(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ResetTestState()
-	viper.Set("ConfigDir", t.TempDir())
-	config.InitConfig()
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
 	require.NoError(t, config.InitClient())
 
 	registry := test_utils.RegistryMockup(t, "/test-prefix")
 	defer registry.Close()
-	viper.Set("Federation.RegistryUrl", registry.URL)
+	require.NoError(t, param.Set(param.Federation_RegistryUrl, registry.URL))
 	expectedIssuerUrl := registry.URL + "/api/v1.0/registry/test-prefix"
-	url, err := GetNSIssuerURL("/test-prefix")
+	url, err := registry_jwks.GetNSIssuerURL("/test-prefix")
 	assert.Equal(t, nil, err)
 	assert.Equal(t, expectedIssuerUrl, url)
 
-	keyLoc, err := GetJWKSURLFromIssuerURL(url)
+	keyLoc, err := registry_jwks.GetJWKSURLFromIssuerURL(url)
 	assert.Equal(t, nil, err)
 	assert.Equal(t, "https://registry.com:8446/api/v1.0/registry/test-prefix/.well-known/issuer.jwks", keyLoc)
 }

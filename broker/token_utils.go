@@ -46,6 +46,13 @@ var (
 // Launches a background goroutine that periodically expires
 // the namespace key cache
 func LaunchNamespaceKeyMaintenance(ctx context.Context, egrp *errgroup.Group) {
+	// This is launched by both the director and the cache; if we are in a unit test
+	// where both are running in the same process, we only want to
+	// launch the goroutine once.
+	if namespaceKeys != nil {
+		return
+	}
+
 	loader := ttlcache.LoaderFunc[string, *jwk.Cache](
 		func(cache *ttlcache.Cache[string, *jwk.Cache], prefix string) *ttlcache.Item[string, *jwk.Cache] {
 			iss, err := getRegistryIssValue(prefix)
@@ -56,8 +63,9 @@ func LaunchNamespaceKeyMaintenance(ctx context.Context, egrp *errgroup.Group) {
 			jwksUrl := iss + "/.well-known/issuer.jwks"
 
 			ar := jwk.NewCache(ctx)
-			client := &http.Client{Transport: config.GetTransport()}
+			client := &http.Client{Transport: config.GetBasicTransport()}
 			if err = ar.Register(jwksUrl, jwk.WithMinRefreshInterval(15*time.Minute), jwk.WithHTTPClient(client)); err != nil {
+				log.Errorln("Failed to fetch issuer information for", iss, "from JWKS URL", jwksUrl, ":", err)
 				return nil
 			}
 			log.Debugln("Setting public key cache for issuer", iss)
@@ -65,9 +73,9 @@ func LaunchNamespaceKeyMaintenance(ctx context.Context, egrp *errgroup.Group) {
 			return item
 		},
 	)
-	namespaceKeys = ttlcache.New[string, *jwk.Cache](
+	namespaceKeys = ttlcache.New(
 		ttlcache.WithTTL[string, *jwk.Cache](15*time.Minute),
-		ttlcache.WithLoader[string, *jwk.Cache](loader),
+		ttlcache.WithLoader(loader),
 	)
 
 	go namespaceKeys.Start()
@@ -75,6 +83,7 @@ func LaunchNamespaceKeyMaintenance(ctx context.Context, egrp *errgroup.Group) {
 		<-ctx.Done()
 		namespaceKeys.Stop()
 		namespaceKeys.DeleteAll()
+		namespaceKeys = nil
 		return nil
 	})
 }
@@ -113,9 +122,20 @@ func getRegistryIssuerInfo(ctx context.Context, prefix string) (iss string, keys
 	// The actual location of the JWKS at the registry
 	jwksUrl := iss + "/.well-known/issuer.jwks"
 
+	if namespaceKeys == nil {
+		err = errors.New("namespace key cache not initialized; call LaunchNamespaceKeyMaintenance first")
+		return
+	}
+
 	item := namespaceKeys.Get(prefix)
-	if item.Value() != nil {
-		keyset, err = item.Value().Get(ctx, jwksUrl)
+	if item.Value() == nil {
+		err = errors.Errorf("failed to load issuer information for namespace %s: namespace may not be registered in the registry or registry endpoint is unreachable", prefix)
+		return
+	}
+	keyset, err = item.Value().Get(ctx, jwksUrl)
+	if err != nil {
+		err = errors.Wrapf(err, "failed to retrieve keyset from JWKS URL %s for namespace %s", jwksUrl, prefix)
+		return
 	}
 	return
 }
@@ -138,8 +158,8 @@ func createToken(namespace, subject, audience string, desiredScope token_scopes.
 	return
 }
 
-func getCacheHostnameFromToken(token []byte) (hostname string, err error) {
-	tok, err := jwt.Parse(token, jwt.WithVerify(false), jwt.WithValidate(false))
+func getCacheHostnameFromToken(tokenBytes []byte) (hostname string, err error) {
+	tok, err := token.UnsafeParseClaims(string(tokenBytes))
 	if err != nil {
 		return
 	}
@@ -158,25 +178,23 @@ func getCacheHostnameFromToken(token []byte) (hostname string, err error) {
 
 // Given a token and a namespace prefix, determine if it has the desired scope
 // and audience.
-func verifyToken(ctx context.Context, token, namespace, audience string, requiredScope token_scopes.TokenScope) (ok bool, err error) {
+func verifyToken(ctx context.Context, tokenStr, namespace, audience string, requiredScope token_scopes.TokenScope) (ok bool, err error) {
 	issuerUrl, keyset, err := getRegistryIssuerInfo(ctx, namespace)
 	if err != nil {
-		return
-	}
-
-	tok, err := jwt.Parse([]byte(token), jwt.WithKeySet(keyset), jwt.WithValidate(true))
-	if err != nil {
+		err = errors.Wrapf(err, "failed to get issuer info for namespace %s", namespace)
 		return
 	}
 
 	scopeValidator := token_scopes.CreateScopeValidator([]token_scopes.TokenScope{requiredScope}, false)
-	err = jwt.Validate(tok,
+	_, err = token.VerifyWithKeyset(tokenStr, keyset,
 		jwt.WithAudience(audience),
 		jwt.WithValidator(scopeValidator),
 		jwt.WithClaimValue("iss", issuerUrl),
 	)
 	if err == nil {
 		ok = true
+	} else {
+		err = errors.Wrap(err, "failed to verify token")
 	}
 	return
 }

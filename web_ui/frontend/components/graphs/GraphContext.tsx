@@ -1,7 +1,6 @@
 'use client';
 
-import { createContext, Dispatch, useReducer } from 'react';
-import { ReactNode } from 'react';
+import { createContext, Dispatch, ReactNode, useReducer } from 'react';
 import { DateTime } from 'luxon';
 import { TimeDuration, TimeDurationString } from '@/components';
 
@@ -41,31 +40,31 @@ const rangeValues: Record<string, RangePreset> = {
   '1h': {
     prevRange: '1h',
     nextRange: '1d',
-    resolution: '1m',
+    resolution: '40s', // 60
     rate: '1m',
   },
   '1d': {
     prevRange: '1h',
     nextRange: '1w',
-    resolution: '30m',
+    resolution: '15m', // 48
     rate: '30m',
   },
   '1w': {
     prevRange: '1d',
     nextRange: '4w',
-    resolution: '4h',
+    resolution: '90m', // 35
     rate: '4h',
   },
   '4w': {
     prevRange: '1w',
     nextRange: '1y',
-    resolution: '12h',
+    resolution: '6h', // 56
     rate: '12h',
   },
   '1y': {
     prevRange: '4w',
     nextRange: '1y',
-    resolution: '7d',
+    resolution: '4d', // 52
     rate: '7d',
   },
 };
@@ -154,10 +153,19 @@ function graphReducer(state: GraphContextType, action: GraphReducerAction) {
 
   // Update the current windows url to reflect the new state
   if (window !== undefined) {
+    // Read in the current url params
+    const urlParams = new URLSearchParams(window.location.search);
+    // Update the time and range params
+    let time = newState.time.toISO();
+    if (time) {
+      urlParams.set('time', time);
+    }
+    urlParams.set('range', newState.range.toString());
+
     window.history.pushState(
       {},
       '',
-      `?time=${newState.time.toISO()}&range=${newState.range.toString()}`
+      urlParams.toString() ? `?${urlParams.toString()}` : ''
     );
   }
 

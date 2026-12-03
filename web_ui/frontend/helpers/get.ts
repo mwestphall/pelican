@@ -6,16 +6,18 @@
 
 import { Config, ParameterValueRecord } from '@/components/configuration';
 import {
+  getConfig as getConfigResponse,
   getDirectorNamespaces as getDirectorNamespacesResponse,
   getDirectorServers as getDirectorServersResponse,
-  getConfig as getConfigResponse,
   getNamespaces,
 } from '@/helpers/api';
 import { flattenObject } from '@/app/config/util';
-import { DirectorNamespace } from '@/types';
+import {
+  DirectorNamespace,
+  WellKnownConfiguration,
+  ServerGeneral,
+} from '@/types';
 import { RegistryNamespace } from '@/index';
-import { getObjectValue } from '@/helpers/util';
-import { ServerGeneral } from '@/types';
 
 /**
  * Director Getters
@@ -69,45 +71,16 @@ export const getExtendedNamespaces = async (): Promise<
     }
   });
 
-  return data.map((d) => {
+  const mappedData = data.map((d) => {
     return { namespace: d };
   });
+
+  const sortedData = mappedData.sort((a, b) => {
+    return (
+      new Date(b.namespace.admin_metadata.updated_at).getTime() -
+      new Date(a.namespace.admin_metadata.updated_at).getTime()
+    );
+  });
+
+  return sortedData;
 };
-
-/**
- * Get federation URLs
- */
-export const getFederationUrls = async () => {
-  try {
-    const response = await getConfigResponse();
-    const responseData = (await response.json()) as Config;
-
-    const federationUrls = UrlData.map(({ key, text }) => {
-      let url = getObjectValue<string>(responseData, key);
-      if (url && !url?.startsWith('http://') && !url?.startsWith('https://')) {
-        url = 'https://' + url;
-      }
-
-      return {
-        text,
-        url,
-      };
-    });
-
-    return federationUrls;
-  } catch (e) {
-    console.error(e);
-    return [];
-  }
-};
-const UrlData = [
-  { key: ['Federation', 'NamespaceUrl'], text: 'Namespace Registry' },
-  { key: ['Federation', 'DirectorUrl'], text: 'Director' },
-  { key: ['Federation', 'RegistryUrl'], text: 'Registry' },
-  {
-    key: ['Federation', 'TopologyNamespaceUrl'],
-    text: 'Topology Namespace',
-  },
-  { key: ['Federation', 'DiscoveryUrl'], text: 'Discovery' },
-  { key: ['Federation', 'JwkUrl'], text: 'JWK' },
-];

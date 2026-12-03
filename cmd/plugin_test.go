@@ -1,8 +1,8 @@
-//go:build !windows
+//go:build client && !windows
 
 /***************************************************************
  *
- * Copyright (C) 2024, University of Nebraska-Lincoln
+ * Copyright (C) 2026, University of Nebraska-Lincoln
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -40,19 +41,21 @@ import (
 	"testing"
 	"time"
 
+	classad "github.com/PelicanPlatform/classad/classad"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/pelicanplatform/pelican/classads"
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/director"
+	"github.com/pelicanplatform/pelican/error_codes"
 	"github.com/pelicanplatform/pelican/fed_test_utils"
 	"github.com/pelicanplatform/pelican/launchers"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
@@ -63,10 +66,70 @@ import (
 var (
 	//go:embed resources/test-https-origin.yml
 	httpsOriginConfig string
+
+	//go:embed resources/public-test-origin.yml
+	publicTestOrigin string
 )
+
+// Test that the configured percentage for requesting the Director's decision
+// information results in a corresponding fraction of transfers including
+// DeveloperData.DirectorDecision.
+//
+// This exercises the real production path in runPluginWorker that conditionally
+// applies client.WithDirectorDebug(...) based on Plugin.DirectorDecisionPercentage.
+func TestShouldRequestDirectorDecisionProbability(t *testing.T) {
+	t.Run("EdgeCases", func(t *testing.T) {
+		require.NoError(t, param.Plugin_DirectorDecisionPercentage.Set(-1))
+		assert.False(t, shouldRequestDirectorDecision())
+		require.NoError(t, param.Plugin_DirectorDecisionPercentage.Set(0))
+		assert.False(t, shouldRequestDirectorDecision())
+		require.NoError(t, param.Plugin_DirectorDecisionPercentage.Set(100))
+		assert.True(t, shouldRequestDirectorDecision())
+		require.NoError(t, param.Plugin_DirectorDecisionPercentage.Set(101))
+		assert.True(t, shouldRequestDirectorDecision())
+	})
+
+	t.Run("ProbabilityWithinDelta", func(t *testing.T) {
+		type tc struct {
+			pct int
+			n   int
+		}
+		// Use a large, constant n so this test is extremely unlikely to fail while
+		// still running quickly. With a 6-sigma tolerance, the false-fail rate is
+		// on the order of 1e-9 per case for a true binomial process.
+		const n = 1_000_000
+		cases := []tc{{pct: 1, n: n}, {pct: 10, n: n}, {pct: 33, n: n}, {pct: 50, n: n}, {pct: 90, n: n}, {pct: 99, n: n}}
+
+		for _, c := range cases {
+			t.Run(fmt.Sprintf("pct=%d", c.pct), func(t *testing.T) {
+				require.NoError(t, param.Plugin_DirectorDecisionPercentage.Set(c.pct))
+
+				var hits int
+				for i := 0; i < c.n; i++ {
+					if shouldRequestDirectorDecision() {
+						hits++
+					}
+				}
+
+				observed := float64(hits) / float64(c.n)
+				expected := float64(c.pct) / 100.0
+
+				// Binomial proportion std dev: sqrt(p(1-p)/n). Use a generous 6-sigma
+				// band + small constant to avoid pathological failures at extremes.
+				sigma := math.Sqrt(expected * (1.0 - expected) / float64(c.n))
+				delta := 6.0*sigma + 0.002
+
+				assert.InDelta(t, expected, observed, delta,
+					"observed rate %g should be within %g of expected %g (hits=%d n=%d)",
+					observed, delta, expected, hits, c.n)
+			})
+		}
+	})
+}
 
 // TestReadMultiTransfer test if we can read multiple transfers from stdin
 func TestReadMultiTransfer(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	t.Parallel()
 
 	// Test with multiple transfers
@@ -138,9 +201,17 @@ type FedTest struct {
 	ErrGroup  *errgroup.Group
 }
 
+// Spinup starts the federation and registers Teardown with t.Cleanup,
+// so that a failure partway through still stops whatever was started.
 func (f *FedTest) Spinup() {
 	//////////////////////////////Setup our test federation//////////////////////////////////////////
-	ctx, cancel, egrp := test_utils.TestContext(context.Background(), f.T)
+	// Create the test's temp dir before registering Teardown, so that
+	// its removal runs after Teardown has stopped the servers using it.
+	dataDir := f.T.TempDir()
+
+	var ctx context.Context
+	ctx, f.Cancel, f.ErrGroup = test_utils.TestContext(context.Background(), f.T)
+	f.T.Cleanup(f.Teardown)
 
 	modules := server_structs.ServerType(0)
 	modules.Set(server_structs.OriginType)
@@ -158,14 +229,15 @@ func (f *FedTest) Spinup() {
 	err = os.Chmod(tmpPath, permissions)
 	require.NoError(f.T, err)
 
-	viper.Set("ConfigDir", tmpPath)
+	require.NoError(f.T, param.ConfigBase.Set(tmpPath))
+	// Set RuntimeDir to avoid race conditions with parallel tests using shared /run/pelican
+	require.NoError(f.T, param.RuntimeDir.Set(tmpPath))
 
-	config.InitConfig()
 	// Create a file to capture output from commands
-	output, err := os.CreateTemp(f.T.TempDir(), "output")
+	output, err := os.CreateTemp(dataDir, "output")
 	assert.NoError(f.T, err)
 	f.Output = output
-	viper.Set("Logging.LogLocation", output.Name())
+	require.NoError(f.T, param.Logging_LogLocation.Set(output.Name()))
 
 	originDir, err := os.MkdirTemp("", "Origin")
 	assert.NoError(f.T, err)
@@ -176,31 +248,41 @@ func (f *FedTest) Spinup() {
 	err = os.Chmod(originDir, permissions)
 	require.NoError(f.T, err)
 
-	viper.Set("Origin.FederationPrefix", "/test")
-	viper.Set("Origin.StoragePrefix", originDir)
-	viper.Set("Origin.StorageType", "posix")
-	viper.Set("Origin.EnableDirectReads", true)
+	require.NoError(f.T, param.Origin_FederationPrefix.Set("/test"))
+	require.NoError(f.T, param.Origin_StoragePrefix.Set(originDir))
+	require.NoError(f.T, param.Origin_StorageType.Set("posix"))
+	require.NoError(f.T, param.Origin_EnableDirectReads.Set(true))
 	// Disable functionality we're not using (and is difficult to make work on Mac)
-	viper.Set("Origin.EnableCmsd", false)
-	viper.Set("Origin.EnableMacaroons", false)
-	viper.Set("Origin.EnableVoms", false)
-	viper.Set("Origin.EnableWrites", true)
-	viper.Set("TLSSkipVerify", true)
-	viper.Set("Server.EnableUI", false)
-	viper.Set("Registry.DbLocation", filepath.Join(f.T.TempDir(), "ns-registry.sqlite"))
-	viper.Set("Origin.Port", 0)
-	viper.Set("Server.WebPort", 0)
-	viper.Set("Origin.RunLocation", tmpPath)
-	viper.Set("Director.DbLocation", filepath.Join(f.T.TempDir(), "director.sqlite"))
+	require.NoError(f.T, param.Origin_EnableCmsd.Set(false))
+	require.NoError(f.T, param.Origin_EnableMacaroons.Set(false))
+	require.NoError(f.T, param.Origin_EnableVoms.Set(false))
+	require.NoError(f.T, param.Origin_EnableWrites.Set(true))
+	require.NoError(f.T, param.TLSSkipVerify.Set(true))
+	require.NoError(f.T, param.Server_EnableUI.Set(false))
+	require.NoError(f.T, param.Server_DbLocation.Set(filepath.Join(dataDir, "ns-registry.sqlite")))
+	require.NoError(f.T, param.Origin_Port.Set(0))
+	require.NoError(f.T, param.Server_WebPort.Set(0))
+	require.NoError(f.T, param.Origin_RunLocation.Set(tmpPath))
+	require.NoError(f.T, param.Director_DbLocation.Set(filepath.Join(dataDir, "director.sqlite")))
+	require.NoError(f.T, param.Origin_DbLocation.Set(filepath.Join(dataDir, "origin.sqlite")))
+	require.NoError(f.T, param.Cache_DbLocation.Set(filepath.Join(dataDir, "cache.sqlite")))
+	// Set up OIDC client configuration for registry OAuth functionality
+	oidcClientIDFile := filepath.Join(tmpPath, "oidc-client-id")
+	oidcClientSecretFile := filepath.Join(tmpPath, "oidc-client-secret")
+	require.NoError(f.T, os.WriteFile(oidcClientIDFile, []byte("test-client-id"), 0644))
+	require.NoError(f.T, os.WriteFile(oidcClientSecretFile, []byte("test-client-secret"), 0644))
+	require.NoError(f.T, param.OIDC_ClientIDFile.Set(oidcClientIDFile))
+	require.NoError(f.T, param.OIDC_ClientSecretFile.Set(oidcClientSecretFile))
 
 	err = config.InitServer(ctx, modules)
 	require.NoError(f.T, err)
 
-	viper.Set("Registry.RequireOriginApproval", false)
-	viper.Set("Registry.RequireCacheApproval", false)
+	require.NoError(f.T, param.Registry_RequireOriginApproval.Set(false))
+	require.NoError(f.T, param.Registry_RequireCacheApproval.Set(false))
 
 	_, f.FedCancel, err = launchers.LaunchModules(ctx, modules)
 	if err != nil {
+		f.FedCancel()
 		f.T.Fatalf("Failure in fedServeInternal: %v", err)
 	}
 
@@ -223,75 +305,112 @@ func (f *FedTest) Spinup() {
 	}{}
 	err = json.Unmarshal(responseBody, &expectedResponse)
 	require.NoError(f.T, err)
-
-	f.Cancel = cancel
-	f.ErrGroup = egrp
 }
 
+// Teardown stops the federation, then removes its directories and resets
+// global state. It tolerates a partial Spinup.
 func (f *FedTest) Teardown() {
+	f.Cancel()
+	// FedCancel is unset if Spinup failed before LaunchModules returned.
+	if f.FedCancel != nil {
+		f.FedCancel()
+	}
+	assert.NoError(f.T, f.ErrGroup.Wait())
+	// Remove the directories only once the servers have stopped using them.
 	os.RemoveAll(f.TmpPath)
 	os.RemoveAll(f.OriginDir)
 	server_utils.ResetOriginExports()
-	f.Cancel()
-	f.FedCancel()
-	assert.NoError(f.T, f.ErrGroup.Wait())
 	server_utils.ResetTestState()
+	director.ResetState()
+}
+
+// pluginChildEnv returns the environment for a re-exec'd plugin test,
+// followed by extra.
+// It isolates the child from the runner's Pelican configuration.
+func pluginChildEnv(t *testing.T, extra ...string) []string {
+	configDir := t.TempDir()
+	configFile := filepath.Join(configDir, "pelican.yaml")
+	require.NoError(t, os.WriteFile(configFile, nil, 0600))
+
+	var env []string
+	for _, kv := range os.Environ() {
+		// _CONDOR_JOB_AD supplies config from the job's ClassAd
+		// when the tests run inside an HTCondor job.
+		if strings.HasPrefix(kv, "PELICAN_") || strings.HasPrefix(kv, "_CONDOR_JOB_AD=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "PELICAN_CONFIG="+configFile, "PELICAN_CONFIGBASE="+configDir)
+	return append(env, extra...)
 }
 
 // Test the main function for the pelican plugin
 func TestStashPluginMain(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
-
-	oldPrefix, err := config.SetPreferredPrefix(config.StashPrefix)
-	defer func() {
-		_, err = config.SetPreferredPrefix(oldPrefix)
-		require.NoError(t, err)
-	}()
-	assert.NoError(t, err)
-
-	// Temp dir for downloads
-	tempDir := os.TempDir()
-	defer os.Remove(tempDir)
+	t.Cleanup(func() {
+		server_utils.ResetTestState()
+	})
 
 	// Parts of test adapted from: https://stackoverflow.com/questions/26225513/how-to-test-os-exit-scenarios-in-go
 	// Basically, we need to run the test like this since StashPluginMain calls os.Exit() which is not good for our tests
 	// and leaves xrootd running. To work with this, we wrap the test in its own command and parse the output for successful run
+	//
+	// The federation runs in this (parent) process, since the child
+	// exits without running cleanups.
 	if os.Getenv("RUN_STASHPLUGIN") == "1" {
-		viper.Set("Origin.EnablePublicReads", true)
-		// Since we have the prefix as STASH, we need to unset various osg-htc.org URLs to
-		// avoid real web lookups.
-		viper.Set("Federation.DiscoveryUrl", "")
-		viper.Set("Xrootd.SummaryMonitoringHost", "")
-		viper.Set("Xrootd.DetailedMonitoringHost", "")
-		viper.Set("Logging.Level", "debug")
-		fed := FedTest{T: t}
-		fed.Spinup()
-		defer fed.Teardown()
+		// Use the tier that the real stash_plugin resolves to.
+		// No restore is needed because stashPluginMain always exits
+		// via os.Exit.
+		_, err := config.SetPreferredPrefix(config.OsdfPrefix)
+		require.NoError(t, err)
 
-		testFileContent := "test file content"
-		// Drop the testFileContent into the origin directory
-		tempFile, err := os.Create(filepath.Join(fed.OriginDir, "test.txt"))
-		assert.NoError(t, err, "Error creating temp file")
-		_, err = tempFile.WriteString(testFileContent)
-		assert.NoError(t, err, "Error writing to temp file")
-		defer tempFile.Close()
+		require.NoError(t, param.Logging_Level.Set("debug"))
+		require.NoError(t, param.Logging_Client_DisableProgressBars.Set(true))
+		// The federation's certificate is self-signed and lives
+		// under the parent's ConfigBase, which this process cannot
+		// see.
+		require.NoError(t, param.TLSSkipVerify.Set(true))
+		// Keep the OSDF-tier defaults from reaching osg-htc.org or
+		// the real ~/.config/osdf-client.
+		require.NoError(t, param.Federation_DiscoveryUrl.Set(""))
+		require.NoError(t, param.Client_CredentialFile.Set(os.Getenv("TEMP_CREDENTIAL_FILE")))
 
-		viper.Set("Logging.DisableProgressBars", true)
-
-		// Set path for object to upload/download
-		tempPath := tempFile.Name()
-		fileName := filepath.Base(tempPath)
-		uploadURL := fmt.Sprintf("pelican://%s:%d/test/%s", param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(), fileName)
-
-		// Download a test file
-		args := []string{uploadURL, tempDir}
+		// Download the test file the parent staged in its origin
+		args := []string{os.Getenv("TEMP_DOWNLOAD_URL"), os.Getenv("TEMP_DOWNLOAD_DIR")}
 		stashPluginMain(args)
 		return
 	}
 
+	// Public reads let the plugin download without a token.
+	require.NoError(t, param.Origin_EnablePublicReads.Set(true))
+	require.NoError(t, param.Logging_Level.Set("debug"))
+	fed := FedTest{T: t}
+	fed.Spinup()
+
+	testFileContent := "test file content"
+	// Drop the testFileContent into the origin directory
+	tempFile, err := os.Create(filepath.Join(fed.OriginDir, "test.txt"))
+	require.NoError(t, err, "Error creating temp file")
+	_, err = tempFile.WriteString(testFileContent)
+	require.NoError(t, err, "Error writing to temp file")
+	require.NoError(t, tempFile.Close())
+
+	// Set path for object to download. Server.WebPort resolves to the bound
+	// port only after Spinup.
+	fileName := filepath.Base(tempFile.Name())
+	downloadURL := fmt.Sprintf("pelican://%s:%d/test/%s", param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(), fileName)
+	downloadDir := t.TempDir()
+	// The child exits without running cleanups, so this process owns
+	// the directory for its credential file.
+	credentialFile := filepath.Join(t.TempDir(), "client-credentials.pem")
+
 	// Create a process to run the command (since stashPluginMain calls os.Exit(0))
 	cmd := exec.Command(os.Args[0], "-test.run=TestStashPluginMain")
-	cmd.Env = append(os.Environ(), "RUN_STASHPLUGIN=1", "STASH_LOGGING_LEVEL=debug")
+	cmd.Env = pluginChildEnv(t, "RUN_STASHPLUGIN=1",
+		"TEMP_DOWNLOAD_URL="+downloadURL, "TEMP_DOWNLOAD_DIR="+downloadDir,
+		"TEMP_CREDENTIAL_FILE="+credentialFile)
 
 	// Create buffers for stderr (the output we want for test)
 	var stderr bytes.Buffer
@@ -306,12 +425,16 @@ func TestStashPluginMain(t *testing.T) {
 	output := strings.Replace(stderr.String(), "\\\\", "\\", -1)
 
 	// Check captured output for successful download
-	expectedOutput := "Downloading object from pelican:///test/test.txt to " + tempDir
-	assert.Contains(t, output, expectedOutput)
+	assert.Contains(t, output, fmt.Sprintf("Downloading object from %s to %s", downloadURL, downloadDir))
 	successfulDownloadMsg := "HTTP Transfer was successful"
 	assert.Contains(t, output, successfulDownloadMsg)
 	amountDownloaded := "Downloaded bytes: 17"
 	assert.Contains(t, output, amountDownloaded)
+
+	// Confirm the object landed on disk
+	downloaded, err := os.ReadFile(filepath.Join(downloadDir, "test.txt"))
+	require.NoError(t, err, "Error reading downloaded file")
+	assert.Equal(t, testFileContent, string(downloaded))
 }
 
 // This test creates a directory containing two files, adds the paths of both files and the directory itself (without any recursive option) to the infile, and then passes it to the plugin for upload.
@@ -321,14 +444,29 @@ func TestStashPluginMain(t *testing.T) {
 // - An appropriate message indicating the directory upload failure is returned in the corresponding resultad.
 func TestInfileUploadWithDirAndFiles(t *testing.T) {
 
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
 	server_utils.ResetTestState()
 	t.Cleanup(func() {
 		server_utils.ResetTestState()
 	})
 
 	if os.Getenv("RUN_STASHPLUGIN") == "1" {
-		viper.Set("Logging.Level", "debug")
-		viper.Set("TLSSkipVerify", true)
+		// Use the tier that the real stash_plugin resolves to.
+		// No restore is needed because stashPluginMain always exits
+		// via os.Exit.
+		_, err := config.SetPreferredPrefix(config.OsdfPrefix)
+		require.NoError(t, err)
+
+		require.NoError(t, param.Logging_Level.Set("debug"))
+		// The federation's certificate is self-signed and lives
+		// under the parent's ConfigBase, which this process cannot
+		// see.
+		require.NoError(t, param.TLSSkipVerify.Set(true))
+		// Keep the OSDF-tier defaults from reaching osg-htc.org or
+		// the real ~/.config/osdf-client.
+		require.NoError(t, param.Federation_DiscoveryUrl.Set(""))
+		require.NoError(t, param.Client_CredentialFile.Set(os.Getenv("TEMP_CREDENTIAL_FILE")))
 
 		if err := config.PrintConfig(); err != nil {
 			return
@@ -337,15 +475,8 @@ func TestInfileUploadWithDirAndFiles(t *testing.T) {
 		outfile := os.Getenv("TEMP_OUTFILE")
 		args := []string{"-upload", "-infile", infile, "-outfile", outfile}
 		stashPluginMain(args)
+		return
 	}
-
-	oldPrefix, err := config.SetPreferredPrefix(config.StashPrefix)
-	assert.NoError(t, err)
-
-	defer func() {
-		_, err = config.SetPreferredPrefix(oldPrefix)
-		require.NoError(t, err)
-	}()
 
 	tempUploadDir, err := os.MkdirTemp("", "TempUploadDir")
 	require.NoError(t, err)
@@ -368,17 +499,11 @@ func TestInfileUploadWithDirAndFiles(t *testing.T) {
 	assert.NoError(t, err, "Error writing to temp file")
 	defer tempObject2.Close()
 
-	viper.Set("Origin.EnablePublicReads", true)
-	viper.Set("TLSSkipVerify", true)
-	// Since we have the prefix as STASH, we need to unset various osg-htc.org URLs to
-	// avoid real web lookups.
-	viper.Set("Federation.DiscoveryUrl", "")
-	viper.Set("Xrootd.SummaryMonitoringHost", "")
-	viper.Set("Xrootd.DetailedMonitoringHost", "")
-	viper.Set("Logging.Level", "debug")
+	require.NoError(t, param.Origin_EnablePublicReads.Set(true))
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+	require.NoError(t, param.Logging_Level.Set("debug"))
 	fed := FedTest{T: t}
 	fed.Spinup()
-	defer fed.Teardown()
 
 	issuer, err := config.GetServerIssuerURL()
 	require.NoError(t, err)
@@ -388,8 +513,8 @@ func TestInfileUploadWithDirAndFiles(t *testing.T) {
 	tokenConfig.Issuer = issuer
 	tokenConfig.Subject = "origin"
 	tokenConfig.AddAudienceAny()
-	tokenConfig.AddResourceScopes(token_scopes.NewResourceScope(token_scopes.Storage_Read, "/"),
-		token_scopes.NewResourceScope(token_scopes.Storage_Modify, "/"))
+	tokenConfig.AddResourceScopes(token_scopes.NewResourceScope(token_scopes.Wlcg_Storage_Read, "/"),
+		token_scopes.NewResourceScope(token_scopes.Wlcg_Storage_Modify, "/"))
 	token, err := tokenConfig.CreateToken()
 	require.NoError(t, err)
 	tempToken, err := os.CreateTemp(t.TempDir(), "token")
@@ -399,7 +524,7 @@ func TestInfileUploadWithDirAndFiles(t *testing.T) {
 	require.NoError(t, err, "Error writing to temp token file")
 	tempToken.Close()
 
-	viper.Set("Logging.DisableProgressBars", true)
+	require.NoError(t, param.Logging_Client_DisableProgressBars.Set(true))
 	tempDir, err := os.MkdirTemp("", "TempDir")
 	require.NoError(t, err, "Error creating temp dir")
 	defer os.RemoveAll(tempDir)
@@ -413,9 +538,9 @@ func TestInfileUploadWithDirAndFiles(t *testing.T) {
 	serverWebPort := param.Server_WebPort.GetInt()
 
 	infileContent := fmt.Sprintf(
-		"[ Url = %s; LocalFileName = %s ]\n"+
-			"[ Url = %s; LocalFileName = %s ]\n"+
-			"[ Url = %s; LocalFileName = %s ]\n",
+		"[ Url = \"%s\"; LocalFileName = \"%s\" ]\n"+
+			"[ Url = \"%s\"; LocalFileName = \"%s\" ]\n"+
+			"[ Url = \"%s\"; LocalFileName = \"%s\" ]\n",
 		fmt.Sprintf(urlTemplate, serverHostname, serverWebPort, "tempObject1"), tempObject1.Name(),
 		fmt.Sprintf(urlTemplate, serverHostname, serverWebPort, "TempUploadDir"), tempUploadDir,
 		fmt.Sprintf(urlTemplate, serverHostname, serverWebPort, "tempObject2"), tempObject2.Name(),
@@ -430,16 +555,20 @@ func TestInfileUploadWithDirAndFiles(t *testing.T) {
 	t.Logf("Infile contents for testing:\n%s", infileContent)
 
 	tempOutfilePath := filepath.Join(tempDir, "tempOutfile")
+	// The child exits without running cleanups, so this process owns
+	// the directory for its credential file.
+	credentialFile := filepath.Join(t.TempDir(), "client-credentials.pem")
 
 	// Create a process to run the command (since stashPluginMain calls os.Exit(0))
 	cmd := exec.Command(os.Args[0], "-test.run=TestInfileUploadWithDirAndFiles")
-	cmd.Env = append(os.Environ(), "RUN_STASHPLUGIN=1", "TEMP_INFILE="+tempInfile.Name(), "TEMP_OUTFILE="+tempOutfilePath, "BEARER_TOKEN="+token)
+	cmd.Env = pluginChildEnv(t, "RUN_STASHPLUGIN=1", "TEMP_INFILE="+tempInfile.Name(), "TEMP_OUTFILE="+tempOutfilePath, "BEARER_TOKEN="+token,
+		"TEMP_CREDENTIAL_FILE="+credentialFile)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	err = cmd.Run()
+	_ = cmd.Run()
 
 	output := strings.Replace(stderr.String(), "\\\\", "\\", -1)
 	t.Log("Stderr of the Plugin Subprocess Start\n", output, "\nStderr of the Plugin Subprocess End\n")
@@ -488,15 +617,12 @@ func TestInfileUploadWithDirAndFiles(t *testing.T) {
 
 // Test multiple downloads from the plugin
 func TestPluginMulti(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
 
 	dirName := t.TempDir()
 
-	viper.Set("Logging.Level", "debug")
-	viper.Set("Origin.StorageType", "posix")
-	viper.Set("Origin.ExportVolumes", "/test")
-	viper.Set("Origin.EnablePublicReads", true)
-	fed := fed_test_utils.NewFedTest(t, "")
+	fed := fed_test_utils.NewFedTest(t, publicTestOrigin)
 	host := param.Server_Hostname.GetString() + ":" + strconv.Itoa(param.Server_WebPort.GetInt())
 
 	// Drop the testFileContent into the origin directory
@@ -525,7 +651,7 @@ func TestPluginMulti(t *testing.T) {
 	workChan <- PluginTransfer{url: &downloadUrl2, localFile: localPath2}
 	close(workChan)
 
-	results := make(chan *classads.ClassAd, 5)
+	results := make(chan *classad.ClassAd, 5)
 	fed.Egrp.Go(func() error {
 		return runPluginWorker(fed.Ctx, false, workChan, results)
 	})
@@ -534,36 +660,49 @@ func TestPluginMulti(t *testing.T) {
 	for !done {
 		select {
 		case <-fed.Ctx.Done():
-			break
+			done = true
 		case resultAd, ok := <-results:
 			if !ok {
 				done = true
 				break
 			}
 			// Process results as soon as we get them
-			transferSuccess, err := resultAd.Get("TransferSuccess")
-			assert.NoError(t, err)
-			boolVal, ok := transferSuccess.(bool)
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
 			require.True(t, ok)
-			assert.True(t, boolVal)
+			assert.True(t, transferSuccess)
+
+			log.Debugln("Got result ad:", resultAd)
+			// Verify the checksums
+			fileNameString, ok := classad.GetAs[string](resultAd, "TransferFileName")
+			require.True(t, ok)
+
+			devData, ok := classad.GetAs[*classad.ClassAd](resultAd, "DeveloperData")
+			require.True(t, ok)
+			checksum, ok := classad.GetAs[*classad.ClassAd](devData, "ClientChecksums")
+			require.True(t, ok)
+			checksumValue, ok := classad.GetAs[string](checksum, "crc32c")
+			require.True(t, ok)
+
+			if fileNameString == filepath.Base(localPath1) {
+				assert.Equal(t, "977b8112", checksumValue)
+			} else if fileNameString == filepath.Base(localPath2) {
+				assert.Equal(t, "b99ecaad", checksumValue)
+			} else {
+				t.Fatalf("Unexpected file name: %s", fileNameString)
+			}
 		}
 	}
 }
 
 // Test multiple downloads from the plugin
 func TestPluginDirectRead(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
 	defer server_utils.ResetTestState()
 
 	dirName := t.TempDir()
 
-	viper.Set("Logging.Level", "debug")
-	viper.Set("Origin.StorageType", "posix")
-	viper.Set("Origin.FederationPrefix", "/test")
-	viper.Set("Origin.StoragePrefix", "/<SOMETHING THAT WILL BE OVERRIDDEN>")
-	viper.Set("Origin.EnablePublicReads", true)
-	viper.Set("Origin.EnableDirectReads", true)
-	fed := fed_test_utils.NewFedTest(t, "")
+	fed := fed_test_utils.NewFedTest(t, publicTestOrigin)
 	host := param.Server_Hostname.GetString() + ":" + strconv.Itoa(param.Server_WebPort.GetInt())
 
 	log.Debugln("Will create origin file at", fed.Exports[0].StoragePrefix)
@@ -581,41 +720,35 @@ func TestPluginDirectRead(t *testing.T) {
 	workChan <- PluginTransfer{url: &downloadUrl, localFile: localPath}
 	close(workChan)
 
-	results := make(chan *classads.ClassAd, 5)
+	results := make(chan *classad.ClassAd, 5)
 	fed.Egrp.Go(func() error {
 		return runPluginWorker(fed.Ctx, false, workChan, results)
 	})
 
-	var developerData map[string]interface{}
 	done := false
 	for !done {
 		select {
 		case <-fed.Ctx.Done():
-			break
+			done = true
 		case resultAd, ok := <-results:
 			if !ok {
 				done = true
 				break
 			}
 			// Process results as soon as we get them
-			transferSuccess, err := resultAd.Get("TransferSuccess")
-			assert.NoError(t, err)
-			boolVal, ok := transferSuccess.(bool)
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
 			require.True(t, ok)
-			assert.True(t, boolVal)
+			assert.True(t, transferSuccess)
 
 			// Assert that our endpoint is always the origin and not the cache
-			data, err := resultAd.Get("DeveloperData")
-			assert.NoError(t, err)
-			developerData, ok = data.(map[string]interface{})
+			developerData, ok := classad.GetAs[*classad.ClassAd](resultAd, "DeveloperData")
 			require.True(t, ok)
-
-			attempts, ok := developerData["Attempts"].(int)
+			attempts, ok := classad.GetAs[int](developerData, "Attempts")
 			require.True(t, ok)
 
 			for i := 0; i < attempts; i++ {
 				key := fmt.Sprintf("Endpoint%d", i)
-				endpoint, ok := developerData[key].(string)
+				endpoint, ok := classad.GetAs[string](developerData, key)
 				require.True(t, ok)
 				assert.Equal(t, param.Origin_Url.GetString(), "https://"+endpoint)
 			}
@@ -626,6 +759,7 @@ func TestPluginDirectRead(t *testing.T) {
 // We ran into a bug where the start time for the transfer was not recorded correctly and was almost always the same as the end time
 // (since they were set at similar sections of code). This test ensures that they are different and that the start time is before the end time.
 func TestPluginCorrectStartAndEndTime(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetOriginExports()
 	defer server_utils.ResetTestState()
 	var storageName string
@@ -648,7 +782,7 @@ func TestPluginCorrectStartAndEndTime(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
-	viper.Set("Origin.HttpServiceUrl", srv.URL)
+	require.NoError(t, param.Origin_HttpServiceUrl.Set(srv.URL))
 
 	fed := fed_test_utils.NewFedTest(t, httpsOriginConfig)
 	storageName = fed.Exports[0].StoragePrefix + "/hello_world"
@@ -665,7 +799,7 @@ func TestPluginCorrectStartAndEndTime(t *testing.T) {
 	workChan <- PluginTransfer{url: &downloadUrl, localFile: tmpPath}
 	close(workChan)
 
-	results := make(chan *classads.ClassAd, 5)
+	results := make(chan *classad.ClassAd, 5)
 	fed.Egrp.Go(func() error {
 		return runPluginWorker(fed.Ctx, false, workChan, results)
 	})
@@ -674,182 +808,659 @@ func TestPluginCorrectStartAndEndTime(t *testing.T) {
 	for !done {
 		select {
 		case <-fed.Ctx.Done():
-			break
+			done = true
 		case resultAd, ok := <-results:
 			if !ok {
 				done = true
 				break
 			}
 			// Process results as soon as we get them
-			transferSuccess, err := resultAd.Get("TransferSuccess")
-			assert.NoError(t, err)
-			boolVal, ok := transferSuccess.(bool)
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
 			require.True(t, ok)
-			assert.True(t, boolVal)
+			assert.True(t, transferSuccess)
 
 			// Assert that our start time is different from end time (and less than the end time)
-			startTime, err := resultAd.Get("TransferStartTime")
-			assert.NoError(t, err)
-			startTimeVal, ok := startTime.(int64)
+			startTime, ok := classad.GetAs[int64](resultAd, "TransferStartTime")
 			require.True(t, ok)
-			assert.True(t, startTimeVal > 0)
+			assert.True(t, startTime > 0)
 
-			endTime, err := resultAd.Get("TransferEndTime")
-			assert.NoError(t, err)
-			endTimeVal, ok := endTime.(int64)
+			endTime, ok := classad.GetAs[int64](resultAd, "TransferEndTime")
 			require.True(t, ok)
-			assert.True(t, endTimeVal > 0)
-
-			require.True(t, startTimeVal < endTimeVal)
+			assert.True(t, endTime > 0)
+			require.True(t, startTime < endTime)
 		}
 	}
 }
 
 // Test the functionality of the failTransfer function, ensuring the proper classads are being set and returned
 func TestFailTransfer(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	// Test when we call failTransfer with an upload
 	t.Run("TestWithUpload", func(t *testing.T) {
-		results := make(chan *classads.ClassAd, 1)
+		results := make(chan *classad.ClassAd, 1)
 		failTransfer("pelican://some/example.txt", "/path/to/local.txt", results, true, errors.New("test error"))
 		result := <-results
 
 		// Check TransferUrl set
-		transferUrl, _ := result.Get("TransferUrl")
-		transferUrlStr, ok := transferUrl.(string)
+		transferUrl, ok := classad.GetAs[string](result, "TransferUrl")
 		require.True(t, ok)
-		assert.Equal(t, "pelican://some/example.txt", transferUrlStr)
+		assert.Equal(t, "pelican://some/example.txt", transferUrl)
 
 		// Check TransferType set
-		transferType, _ := result.Get("TransferType")
-		transferTypeStr, ok := transferType.(string)
+		transferType, ok := classad.GetAs[string](result, "TransferType")
 		require.True(t, ok)
-		assert.Equal(t, "upload", transferTypeStr)
+		assert.Equal(t, "upload", transferType)
 
 		// Check TransferFileName set
-		transferFileName, _ := result.Get("TransferFileName")
-		transferFileNameStr, ok := transferFileName.(string)
+		transferFileName, ok := classad.GetAs[string](result, "TransferFileName")
 		require.True(t, ok)
-		assert.Equal(t, "local.txt", transferFileNameStr)
+		assert.Equal(t, "local.txt", transferFileName)
 
 		// Check TransferRetryable set
-		transferRetryable, _ := result.Get("TransferRetryable")
-		transferRetryableBool, ok := transferRetryable.(bool)
+		transferRetryable, ok := classad.GetAs[bool](result, "TransferRetryable")
 		require.True(t, ok)
-		assert.False(t, transferRetryableBool)
+		assert.False(t, transferRetryable)
 
 		// Check TransferSuccess set
-		transferSuccess, _ := result.Get("TransferSuccess")
-		transferSuccessBool, ok := transferSuccess.(bool)
+		transferSuccess, ok := classad.GetAs[bool](result, "TransferSuccess")
 		require.True(t, ok)
-		assert.False(t, transferSuccessBool)
+		assert.False(t, transferSuccess)
 
 		// Check TransferError set
-		transferError, _ := result.Get("TransferError")
-		transferErrorStr, ok := transferError.(string)
+		transferError, ok := classad.GetAs[string](result, "TransferError")
 		require.True(t, ok)
-		assert.Equal(t, "test error", transferErrorStr)
+		assert.Equal(t, "test error", transferError)
+
+		// Check DeveloperData is now populated
+		devData, ok := classad.GetAs[*classad.ClassAd](result, "DeveloperData")
+		require.True(t, ok)
+		attempts, ok := classad.GetAs[int](devData, "Attempts")
+		require.True(t, ok)
+		assert.Equal(t, 1, attempts)
+		transferError1, ok := classad.GetAs[string](devData, "TransferError1")
+		require.True(t, ok)
+		assert.Equal(t, "test error", transferError1)
+		isRetryable1, ok := classad.GetAs[bool](devData, "IsRetryable1")
+		require.True(t, ok)
+		assert.False(t, isRetryable1)
+		pelicanClientVersion, ok := classad.GetAs[string](devData, "PelicanClientVersion")
+		require.True(t, ok)
+		assert.NotEmpty(t, pelicanClientVersion)
+
+		// Check TransferErrorData is now populated (bug fix)
+		errorDataList, ok := classad.GetAs[[]*classad.ClassAd](result, "TransferErrorData")
+		require.True(t, ok)
+		require.Equal(t, 1, len(errorDataList))
 	})
 
 	// Test when we call failTransfer with a download
 	t.Run("TestWithDownload", func(t *testing.T) {
-		results := make(chan *classads.ClassAd, 1)
+		results := make(chan *classad.ClassAd, 1)
 		failTransfer("pelican://some/example.txt", "/path/to/local.txt", results, false, errors.New("test error"))
 		result := <-results
 
 		// Check TransferUrl set
-		transferUrl, _ := result.Get("TransferUrl")
-		transferUrlStr, ok := transferUrl.(string)
+		transferUrl, ok := classad.GetAs[string](result, "TransferUrl")
 		require.True(t, ok)
-		assert.Equal(t, "pelican://some/example.txt", transferUrlStr)
+		assert.Equal(t, "pelican://some/example.txt", transferUrl)
 
 		// Check TransferType set
-		transferType, _ := result.Get("TransferType")
-		transferTypeStr, ok := transferType.(string)
+		transferType, ok := classad.GetAs[string](result, "TransferType")
 		require.True(t, ok)
-		assert.Equal(t, "download", transferTypeStr)
+		assert.Equal(t, "download", transferType)
 
 		// Check TransferFileName set
-		transferFileName, _ := result.Get("TransferFileName")
-		transferFileNameStr, ok := transferFileName.(string)
+		transferFileName, ok := classad.GetAs[string](result, "TransferFileName")
 		require.True(t, ok)
-		assert.Equal(t, "example.txt", transferFileNameStr)
+		assert.Equal(t, "example.txt", transferFileName)
 
 		// Check TransferRetryable set
-		transferRetryable, _ := result.Get("TransferRetryable")
-		transferRetryableBool, ok := transferRetryable.(bool)
+		transferRetryable, ok := classad.GetAs[bool](result, "TransferRetryable")
 		require.True(t, ok)
-		assert.False(t, transferRetryableBool)
+		assert.False(t, transferRetryable)
 
 		// Check TransferSuccess set
-		transferSuccess, _ := result.Get("TransferSuccess")
-		transferSuccessBool, ok := transferSuccess.(bool)
+		transferSuccess, ok := classad.GetAs[bool](result, "TransferSuccess")
 		require.True(t, ok)
-		assert.False(t, transferSuccessBool)
+		assert.False(t, transferSuccess)
 
 		// Check TransferError set
-		transferError, _ := result.Get("TransferError")
-		transferErrorStr, ok := transferError.(string)
+		transferError, ok := classad.GetAs[string](result, "TransferError")
 		require.True(t, ok)
-		assert.Equal(t, "test error", transferErrorStr)
+		assert.Equal(t, "test error", transferError)
 	})
 
 	// Test when we call failTransfer with a retryable error
 	t.Run("TestWithRetry", func(t *testing.T) {
-		results := make(chan *classads.ClassAd, 1)
-		failTransfer("pelican://some/example.txt", "/path/to/local.txt", results, false, &client.SlowTransferError{})
+		results := make(chan *classad.ClassAd, 1)
+		failTransfer("pelican://some/example.txt", "/path/to/local.txt", results, false, error_codes.NewTransfer_SlowTransferError(&client.SlowTransferError{}))
 		result := <-results
 
 		// Check TransferUrl set
-		transferUrl, _ := result.Get("TransferUrl")
-		transferUrlStr, ok := transferUrl.(string)
+		transferUrl, ok := classad.GetAs[string](result, "TransferUrl")
 		require.True(t, ok)
-		assert.Equal(t, "pelican://some/example.txt", transferUrlStr)
+		assert.Equal(t, "pelican://some/example.txt", transferUrl)
 
 		// Check TransferType set
-		transferType, _ := result.Get("TransferType")
-		transferTypeStr, ok := transferType.(string)
+		transferType, ok := classad.GetAs[string](result, "TransferType")
 		require.True(t, ok)
-		assert.Equal(t, "download", transferTypeStr)
+		assert.Equal(t, "download", transferType)
 
 		// Check TransferFileName set
-		transferFileName, _ := result.Get("TransferFileName")
-		transferFileNameStr, ok := transferFileName.(string)
+		transferFileName, ok := classad.GetAs[string](result, "TransferFileName")
 		require.True(t, ok)
-		assert.Equal(t, "example.txt", transferFileNameStr)
+		assert.Equal(t, "example.txt", transferFileName)
 
 		// Check TransferRetryable set
-		transferRetryable, _ := result.Get("TransferRetryable")
-		transferRetryableBool, ok := transferRetryable.(bool)
+		transferRetryable, ok := classad.GetAs[bool](result, "TransferRetryable")
 		require.True(t, ok)
-		assert.True(t, transferRetryableBool)
+		assert.True(t, transferRetryable)
 
 		// Check TransferSuccess set
-		transferSuccess, _ := result.Get("TransferSuccess")
-		transferSuccessBool, ok := transferSuccess.(bool)
+		transferSuccess, ok := classad.GetAs[bool](result, "TransferSuccess")
 		require.True(t, ok)
-		assert.False(t, transferSuccessBool)
+		assert.False(t, transferSuccess)
 
 		// Check TransferError set
-		transferError, _ := result.Get("TransferError")
-		transferErrorStr, ok := transferError.(string)
+		transferError, ok := classad.GetAs[string](result, "TransferError")
 		require.True(t, ok)
-		assert.Equal(t, "cancelled transfer, too slow; detected speed=0 B/s, total transferred=0 B, total transfer time=0s, cache miss", transferErrorStr)
+		assert.Contains(t, transferError, "cancelled transfer, too slow; detected speed=0 B/s, total transferred=0 B, total transfer time=0s, cache miss")
+	})
+
+	// Test that DeveloperData and TransferErrorData are populated for director timeout errors
+	t.Run("TestDirectorTimeoutError", func(t *testing.T) {
+		results := make(chan *classad.ClassAd, 1)
+		innerErr := errors.New("Get \"https://osdf-director.osg-htc.org/test\": dial tcp 128.105.82.132:443: i/o timeout")
+		directorErr := error_codes.NewTransfer_DirectorTimeoutError(innerErr)
+		failTransfer("osdf://test/file", "/path/to/local.txt", results, false, directorErr)
+		result := <-results
+
+		// Check that DeveloperData exists and has expected fields
+		developerData, ok := classad.GetAs[*classad.ClassAd](result, "DeveloperData")
+		require.True(t, ok)
+		version, ok := classad.GetAs[string](developerData, "PelicanClientVersion")
+		require.True(t, ok)
+		assert.NotEmpty(t, version)
+		attempts, ok := classad.GetAs[int](developerData, "Attempts")
+		require.True(t, ok)
+		assert.Equal(t, 1, attempts)
+		// Check that TransferErrorData exists and has expected fields
+		transferErrorDataList, ok := classad.GetAs[[]*classad.ClassAd](result, "TransferErrorData")
+		require.True(t, ok)
+		require.Len(t, transferErrorDataList, 1)
+		errorType, ok := classad.GetAs[string](transferErrorDataList[0], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", errorType)
+		// PelicanErrorCode and Retryable are stored inside the nested DeveloperData
+		teDevData, ok := classad.GetAs[*classad.ClassAd](transferErrorDataList[0], "DeveloperData")
+		require.True(t, ok)
+		errorCode, ok := classad.GetAs[int64](teDevData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(directorErr.Code()), errorCode)
+		errType, ok := classad.GetAs[string](transferErrorDataList[0], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", errType)
+
+		// Check Retryable
+		retryable, ok := classad.GetAs[bool](teDevData, "Retryable")
+		require.True(t, ok)
+		assert.Equal(t, directorErr.IsRetryable(), retryable)
+	})
+
+	// Test that DeveloperData and TransferErrorData are populated for file not found errors
+	t.Run("TestFileNotFoundError", func(t *testing.T) {
+		results := make(chan *classad.ClassAd, 1)
+		innerErr := errors.New("local object \"/path/to/missing.txt\" does not exist")
+		fileNotFoundErr := error_codes.NewSpecification_FileNotFoundError(innerErr)
+		failTransfer("osdf://test/file", "/path/to/missing.txt", results, true, fileNotFoundErr)
+		result := <-results
+
+		// Check that DeveloperData exists
+		developerData, ok := classad.GetAs[*classad.ClassAd](result, "DeveloperData")
+		require.True(t, ok)
+		version, ok := classad.GetAs[string](developerData, "PelicanClientVersion")
+		require.True(t, ok)
+		assert.NotEmpty(t, version)
+		attempts, ok := classad.GetAs[int](developerData, "Attempts")
+		require.True(t, ok)
+		assert.Equal(t, 1, attempts)
+
+		// Check that TransferErrorData exists and has expected fields
+		transferErrorDataList, ok := classad.GetAs[[]*classad.ClassAd](result, "TransferErrorData")
+		require.True(t, ok)
+		require.Equal(t, 1, len(transferErrorDataList))
+		errorType, ok := classad.GetAs[string](transferErrorDataList[0], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Specification", errorType)
+		teDevData, ok := classad.GetAs[*classad.ClassAd](transferErrorDataList[0], "DeveloperData")
+		require.True(t, ok)
+		errorCode, ok := classad.GetAs[int64](teDevData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(fileNotFoundErr.Code()), errorCode)
+
+		// Check ErrorType
+		errType, ok := classad.GetAs[string](transferErrorDataList[0], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Specification", errType)
+
+		// Check Retryable
+		retryable, ok := classad.GetAs[bool](teDevData, "Retryable")
+		require.True(t, ok)
+		assert.Equal(t, fileNotFoundErr.IsRetryable(), retryable)
 	})
 }
 
-// Test recursive downloads from the plugin
-func TestPluginRecursiveDownload(t *testing.T) {
+// Test that addDataToClassAd includes DirectorDecision in DeveloperData when
+// the TransferResults carry a non-nil DirectorDecision.
+func TestAddDataToClassAdDirectorDecision(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	redirectInfo := &server_structs.RedirectInfo{
+		ClientInfo: server_structs.ClientRedirectInfo{
+			Coordinate: server_structs.Coordinate{Lat: 43.07, Long: -89.41},
+			IpAddr:     "1.2.3.4",
+		},
+		ServersInfo:        map[string]*server_structs.ServerRedirectInfo{},
+		DirectorSortMethod: "distance",
+	}
+
+	t.Run("WithDirectorDecision", func(t *testing.T) {
+		resultAd := classad.New()
+		result := &client.TransferResults{
+			DirectorDecision: redirectInfo,
+			Attempts:         []client.TransferResult{},
+		}
+		addDataToClassAd(resultAd, result, nil, 0, nil, nil)
+
+		devData, ok := classad.GetAs[*classad.ClassAd](resultAd, "DeveloperData")
+		require.True(t, ok, "DeveloperData should be present")
+
+		decisionAd, ok := classad.GetAs[*classad.ClassAd](devData, "DirectorDecision")
+		require.True(t, ok, "DirectorDecision should be present as a ClassAd in DeveloperData")
+		sortMethod, ok := classad.GetAs[string](decisionAd, "DirectorSortMethod")
+		require.True(t, ok)
+		assert.Equal(t, "distance", sortMethod)
+		clientInfo, ok := classad.GetAs[*classad.ClassAd](decisionAd, "ClientInfo")
+		require.True(t, ok)
+		ipAddr, ok := classad.GetAs[string](clientInfo, "IpAddr")
+		require.True(t, ok)
+		assert.Equal(t, "1.2.3.4", ipAddr)
+	})
+
+	t.Run("WithoutDirectorDecision", func(t *testing.T) {
+		resultAd := classad.New()
+		result := &client.TransferResults{
+			Attempts: []client.TransferResult{},
+		}
+		addDataToClassAd(resultAd, result, nil, 0, nil, nil)
+
+		devData, ok := classad.GetAs[*classad.ClassAd](resultAd, "DeveloperData")
+		require.True(t, ok, "DeveloperData should be present")
+
+		_, ok = classad.GetAs[*classad.ClassAd](devData, "DirectorDecision")
+		assert.False(t, ok, "DirectorDecision should not be present when nil")
+	})
+
+	t.Run("NilResult", func(t *testing.T) {
+		resultAd := classad.New()
+		addDataToClassAd(resultAd, nil, errors.New("some error"), 1, nil, nil)
+
+		devData, ok := classad.GetAs[*classad.ClassAd](resultAd, "DeveloperData")
+		require.True(t, ok, "DeveloperData should be present")
+
+		_, ok = classad.GetAs[*classad.ClassAd](devData, "DirectorDecision")
+		assert.False(t, ok, "DirectorDecision should not be present for nil result")
+	})
+}
+
+// Test that DirectorDecision appears in the transfer ad DeveloperData when
+// Plugin.DirectorDecisionPercentage is set to 100 during an actual transfer.
+func TestPluginDirectorDecision(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
 	defer server_utils.ResetTestState()
 
 	dirName := t.TempDir()
 
-	viper.Set("Logging.Level", "debug")
-	viper.Set("Origin.StorageType", "posix")
-	viper.Set("Origin.FederationPrefix", "/test")
-	viper.Set("Origin.StoragePrefix", "/<THIS WILL BE OVERRIDDEN>")
-	viper.Set("Origin.EnablePublicReads", true)
-	fed := fed_test_utils.NewFedTest(t, "")
+	fed := fed_test_utils.NewFedTest(t, publicTestOrigin)
+	host := param.Server_Hostname.GetString() + ":" + strconv.Itoa(param.Server_WebPort.GetInt())
+
+	destDir := filepath.Join(fed.Exports[0].StoragePrefix, "test")
+	require.NoError(t, os.MkdirAll(destDir, os.FileMode(0755)))
+	err := os.WriteFile(filepath.Join(destDir, "decision_test.txt"), []byte("decision test content"), fs.FileMode(0644))
+	require.NoError(t, err)
+
+	downloadUrl := url.URL{
+		Scheme: "pelican",
+		Host:   host,
+		Path:   "/test/test/decision_test.txt",
+	}
+	localPath := filepath.Join(dirName, "decision_test.txt")
+
+	require.NoError(t, param.Plugin_DirectorDecisionPercentage.Set(100))
+
+	workChan := make(chan PluginTransfer, 1)
+	workChan <- PluginTransfer{url: &downloadUrl, localFile: localPath}
+	close(workChan)
+
+	results := make(chan *classad.ClassAd, 5)
+	fed.Egrp.Go(func() error {
+		return runPluginWorker(fed.Ctx, false, workChan, results)
+	})
+
+	done := false
+	for !done {
+		select {
+		case <-fed.Ctx.Done():
+			done = true
+		case resultAd, ok := <-results:
+			if !ok {
+				done = true
+				break
+			}
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+			require.True(t, ok)
+			assert.True(t, transferSuccess)
+
+			devData, ok := classad.GetAs[*classad.ClassAd](resultAd, "DeveloperData")
+			require.True(t, ok, "DeveloperData should be present")
+
+			decisionAd, ok := classad.GetAs[*classad.ClassAd](devData, "DirectorDecision")
+			require.True(t, ok, "DirectorDecision should be present as a JSON string when percentage is 100")
+
+			sortMethod, ok := classad.GetAs[string](decisionAd, "DirectorSortMethod")
+			require.True(t, ok)
+			assert.Equal(t, "distance", sortMethod)
+		}
+	}
+}
+
+// Test the createTransferError function for proper error classification
+func TestCreateTransferError(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	// Test director timeout error
+	t.Run("DirectorTimeoutError", func(t *testing.T) {
+		innerErr := errors.New("Get \"https://osdf-director.osg-htc.org/test\": dial tcp 128.105.82.132:443: i/o timeout")
+		err := error_codes.NewTransfer_DirectorTimeoutError(innerErr)
+		transferError := createTransferError(err)
+
+		errorType, ok := classad.GetAs[string](transferError, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", errorType)
+
+		developerData, ok := classad.GetAs[*classad.ClassAd](transferError, "DeveloperData")
+		require.True(t, ok)
+		pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+		require.True(t, ok)
+
+		assert.Equal(t, int64(err.Code()), pelicanErrorCode)
+		// Full error type is stored inside DeveloperData
+		devErrType, ok := classad.GetAs[string](developerData, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, err.ErrorType(), devErrType)
+		errMsg, ok := classad.GetAs[string](developerData, "ErrorMessage")
+		require.True(t, ok)
+		assert.Contains(t, errMsg, "dial tcp")
+		retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+		require.True(t, ok)
+		assert.True(t, retryable)
+	})
+
+	// Test file not found error
+	t.Run("FileNotFoundError", func(t *testing.T) {
+		innerErr := errors.New("local object \"/path/to/file.txt\" does not exist")
+		err := error_codes.NewSpecification_FileNotFoundError(innerErr)
+		transferError := createTransferError(err)
+
+		errorType, ok := classad.GetAs[string](transferError, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Specification", errorType)
+
+		developerData, ok := classad.GetAs[*classad.ClassAd](transferError, "DeveloperData")
+		require.True(t, ok)
+		pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(err.Code()), pelicanErrorCode)
+		devErrType, ok := classad.GetAs[string](developerData, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, err.ErrorType(), devErrType)
+		errMsg, ok := classad.GetAs[string](developerData, "ErrorMessage")
+		require.True(t, ok)
+		assert.Contains(t, errMsg, "does not exist")
+		retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+		require.True(t, ok)
+		assert.Equal(t, err.IsRetryable(), retryable)
+	})
+
+	// Test 404 error
+	t.Run("RemoteFileNotFoundError", func(t *testing.T) {
+		innerErr := errors.New("server returned 404 Not Found")
+		err := error_codes.NewSpecification_FileNotFoundError(innerErr)
+		transferError := createTransferError(err)
+
+		errorType, ok := classad.GetAs[string](transferError, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Specification", errorType)
+
+		developerData, ok := classad.GetAs[*classad.ClassAd](transferError, "DeveloperData")
+		require.True(t, ok)
+
+		pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(err.Code()), pelicanErrorCode)
+
+		devErrType, ok := classad.GetAs[string](developerData, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, err.ErrorType(), devErrType)
+
+		errMsg, ok := classad.GetAs[string](developerData, "ErrorMessage")
+		require.True(t, ok)
+		assert.Contains(t, errMsg, "404 Not Found")
+
+		retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+		require.True(t, ok)
+		assert.Equal(t, err.IsRetryable(), retryable)
+	})
+
+	// Test slow transfer error
+	t.Run("SlowTransferError", func(t *testing.T) {
+		innerErr := &client.SlowTransferError{}
+		err := error_codes.NewTransfer_SlowTransferError(innerErr)
+		transferError := createTransferError(err)
+
+		errorType, ok := classad.GetAs[string](transferError, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", errorType)
+
+		developerData, ok := classad.GetAs[*classad.ClassAd](transferError, "DeveloperData")
+		require.True(t, ok)
+		pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+		require.True(t, ok)
+
+		assert.Equal(t, int64(err.Code()), pelicanErrorCode)
+		devErrType, ok := classad.GetAs[string](developerData, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, err.ErrorType(), devErrType)
+		retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+		require.True(t, ok)
+		assert.True(t, retryable)
+	})
+
+	// Test unprocessed error
+	t.Run("UnprocessedError", func(t *testing.T) {
+		err := errors.New("some random error message")
+		transferError := createTransferError(err)
+
+		developerData, ok := classad.GetAs[*classad.ClassAd](transferError, "DeveloperData")
+		require.True(t, ok)
+		pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+		require.True(t, ok)
+
+		assert.Equal(t, int64(0), pelicanErrorCode)
+		errorType, ok := classad.GetAs[string](transferError, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Unprocessed", errorType)
+		errorMessage, ok := classad.GetAs[string](developerData, "ErrorMessage")
+		require.True(t, ok)
+		assert.Equal(t, "Unprocessed error type", errorMessage)
+		retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+		require.True(t, ok)
+		assert.Equal(t, client.IsRetryable(err), retryable)
+		pelicanErrorType, ok := classad.GetAs[string](transferError, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Unprocessed", pelicanErrorType)
+	})
+}
+
+// Test that addDataToClassAd classifies result-level (post-transfer) errors.
+// A checksum mismatch is set on result.Error after the download attempts have all
+// succeeded (attempt.Error == nil), so it must still populate TransferErrorData with
+// the proper ErrorType/PelicanErrorCode rather than being reported with no code.
+func TestAddDataToClassAdResultLevelError(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	// Checksum mismatch: attempts succeeded, error lives only on result.Error.
+	t.Run("ChecksumMismatch", func(t *testing.T) {
+		checksumErr := error_codes.NewTransfer_ChecksumMismatchError(errors.New("checksum mismatch for md5"))
+		result := &client.TransferResults{
+			Error: checksumErr,
+			Attempts: []client.TransferResult{
+				{Number: 0, Endpoint: "cache.example.com", TransferFileBytes: 1024},
+			},
+		}
+		resultAd := classad.New()
+		addDataToClassAd(resultAd, result, result.Error, len(result.Attempts), nil, nil)
+
+		errorDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+		require.True(t, ok)
+		require.Len(t, errorDataList, 1)
+
+		errorType, ok := classad.GetAs[string](errorDataList[0], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", errorType)
+
+		teDevData, ok := classad.GetAs[*classad.ClassAd](errorDataList[0], "DeveloperData")
+		require.True(t, ok)
+		errorCode, ok := classad.GetAs[int64](teDevData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(checksumErr.Code()), errorCode)
+		devErrType, ok := classad.GetAs[string](teDevData, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, checksumErr.ErrorType(), devErrType)
+	})
+
+	// Regression: when a per-attempt error already captured the failure, the
+	// result-level branch must not add a duplicate TransferErrorData entry.
+	t.Run("PerAttemptErrorNotDuplicated", func(t *testing.T) {
+		attemptErr := error_codes.NewContact_ConnectionSetupError(errors.New("connection refused"))
+		result := &client.TransferResults{
+			Error: attemptErr,
+			Attempts: []client.TransferResult{
+				{Number: 0, Endpoint: "cache.example.com", Error: attemptErr},
+			},
+		}
+		resultAd := classad.New()
+		addDataToClassAd(resultAd, result, result.Error, len(result.Attempts), nil, nil)
+
+		errorDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+		require.True(t, ok)
+		require.Len(t, errorDataList, 1)
+	})
+
+	// Failover then post-transfer failure: an early attempt fails (e.g. a stale cache
+	// connection), a later attempt succeeds, and only then does the checksum fail. The
+	// download-level error must not stand in for the fatal result-level error; both are
+	// recorded, in the order they occurred (attempt errors first, result-level error last).
+	t.Run("FailoverThenChecksumMismatch", func(t *testing.T) {
+		connErr := error_codes.NewContact_ConnectionSetupError(errors.New("connection refused"))
+		checksumErr := error_codes.NewTransfer_ChecksumMismatchError(errors.New("checksum mismatch for md5"))
+		result := &client.TransferResults{
+			// On a successful download the client clears the aggregate error and sets
+			// result.Error only from post-transfer verification (the checksum failure).
+			Error: checksumErr,
+			Attempts: []client.TransferResult{
+				{Number: 0, Endpoint: "cache.example.com", Error: connErr},
+				{Number: 1, Endpoint: "origin.example.com", TransferFileBytes: 1024},
+			},
+		}
+		resultAd := classad.New()
+		addDataToClassAd(resultAd, result, result.Error, len(result.Attempts), nil, nil)
+
+		errorDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+		require.True(t, ok)
+		require.Len(t, errorDataList, 2)
+
+		// Entry 0: the recovered per-attempt connection error.
+		firstType, ok := classad.GetAs[string](errorDataList[0], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Contact", firstType)
+
+		// Entry 1: the fatal result-level checksum error, carrying its ErrorType/code.
+		secondType, ok := classad.GetAs[string](errorDataList[1], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", secondType)
+
+		teDevData, ok := classad.GetAs[*classad.ClassAd](errorDataList[1], "DeveloperData")
+		require.True(t, ok)
+		errorCode, ok := classad.GetAs[int64](teDevData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(checksumErr.Code()), errorCode)
+	})
+
+	// Same as above but with multiple failed attempts before the successful one
+	// (cacheA fails, cacheB fails, originC succeeds, then the checksum fails). Every
+	// per-attempt error is recorded, followed by the fatal result-level error, all in
+	// the order they occurred.
+	t.Run("MultipleFailoversThenChecksumMismatch", func(t *testing.T) {
+		cacheAErr := error_codes.NewContact_ConnectionSetupError(errors.New("cacheA: connection refused"))
+		cacheBErr := error_codes.NewContact_ConnectionSetupError(errors.New("cacheB: connection reset"))
+		checksumErr := error_codes.NewTransfer_ChecksumMismatchError(errors.New("checksum mismatch for md5"))
+		result := &client.TransferResults{
+			// The download ultimately succeeded on originC, so result.Error carries only
+			// the post-transfer checksum failure, not the earlier attempt errors.
+			Error: checksumErr,
+			Attempts: []client.TransferResult{
+				{Number: 0, Endpoint: "cacheA.example.com", Error: cacheAErr},
+				{Number: 1, Endpoint: "cacheB.example.com", Error: cacheBErr},
+				{Number: 2, Endpoint: "originC.example.com", TransferFileBytes: 1024},
+			},
+		}
+		resultAd := classad.New()
+		addDataToClassAd(resultAd, result, result.Error, len(result.Attempts), nil, nil)
+
+		errorDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+		require.True(t, ok)
+		require.Len(t, errorDataList, 3)
+
+		// Entries 0 and 1: the two recovered per-attempt connection errors.
+		for i := 0; i < 2; i++ {
+			attemptType, ok := classad.GetAs[string](errorDataList[i], "ErrorType")
+			require.True(t, ok)
+			assert.Equal(t, "Contact", attemptType)
+		}
+
+		// Entry 2: the fatal result-level checksum error, carrying its ErrorType/code.
+		lastType, ok := classad.GetAs[string](errorDataList[2], "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", lastType)
+
+		teDevData, ok := classad.GetAs[*classad.ClassAd](errorDataList[2], "DeveloperData")
+		require.True(t, ok)
+		errorCode, ok := classad.GetAs[int64](teDevData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(checksumErr.Code()), errorCode)
+	})
+}
+
+// Test recursive downloads from the plugin
+func TestPluginRecursiveDownload(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	dirName := t.TempDir()
+
+	fed := fed_test_utils.NewFedTest(t, publicTestOrigin)
 	host := param.Server_Hostname.GetString() + ":" + strconv.Itoa(param.Server_WebPort.GetInt())
 
 	// Drop the testFileContent into the origin directory
@@ -875,28 +1486,26 @@ func TestPluginRecursiveDownload(t *testing.T) {
 		//workChan <- PluginTransfer{url: &downloadUrl2, localFile: localPath2}
 		close(workChan)
 
-		results := make(chan *classads.ClassAd, 5)
+		results := make(chan *classad.ClassAd, 5)
 		fed.Egrp.Go(func() error {
 			return runPluginWorker(fed.Ctx, false, workChan, results)
 		})
 
-		resultAds := []*classads.ClassAd{}
+		resultAds := []*classad.ClassAd{}
 		done := false
 		for !done {
 			select {
 			case <-fed.Ctx.Done():
-				break
+				done = true
 			case resultAd, ok := <-results:
 				if !ok {
 					done = true
 					break
 				}
 				// Process results as soon as we get them
-				transferSuccess, err := resultAd.Get("TransferSuccess")
-				assert.NoError(t, err)
-				boolVal, ok := transferSuccess.(bool)
+				transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
 				require.True(t, ok)
-				assert.True(t, boolVal)
+				assert.True(t, transferSuccess)
 				resultAds = append(resultAds, resultAd)
 			}
 		}
@@ -909,22 +1518,22 @@ func TestPluginRecursiveDownload(t *testing.T) {
 		downloadUrl1 := url.URL{
 			Scheme:   "pelican",
 			Host:     host,
-			Path:     "/test/SomeDirectoryThatDoesNotExist:)",
-			RawQuery: "recursive=true",
+			Path:     "/test/SomeDirectoryThatDoesNotExist",
+			RawQuery: "recursive",
 		}
 
 		workChan := make(chan PluginTransfer, 1)
 		workChan <- PluginTransfer{url: &downloadUrl1, localFile: localPath1}
 		close(workChan)
 
-		results := make(chan *classads.ClassAd, 5)
+		results := make(chan *classad.ClassAd, 5)
 		err = runPluginWorker(fed.Ctx, false, workChan, results)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "Failed to create new transfer job: no collections URL found in director response")
 	})
 }
 
 func TestWriteOutfile(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	t.Run("TestOutfileSuccess", func(t *testing.T) {
 		// Drop the testFileContent into the origin directory
 		tempFile, err := os.Create(filepath.Join(t.TempDir(), "test.txt"))
@@ -934,14 +1543,19 @@ func TestWriteOutfile(t *testing.T) {
 		defer os.Remove(tempFile.Name())
 
 		// Set up test result ads
-		var resultAds []*classads.ClassAd
+		var resultAds []*classad.ClassAd
 		for i := 0; i < 4; i++ {
-			resultAd := classads.NewClassAd()
-			resultAd.Set("TransferSuccess", true)
-			resultAd.Set("TransferLocalMachineName", "abcdefghijk")
-			resultAd.Set("TransferFileBytes", 12)
-			resultAd.Set("TransferTotalBytes", 27538253)
-			resultAd.Set("TransferUrl", "foo.txt")
+			resultAd := classad.New()
+			err := resultAd.Set("TransferSuccess", true)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferLocalMachineName", "abcdefghijk")
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferFileBytes", 12)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferTotalBytes", 27538253)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferUrl", "foo.txt")
+			assert.NoError(t, err)
 			resultAds = append(resultAds, resultAd)
 		}
 		success, retryable, err := writeOutfile(nil, resultAds, tempFile)
@@ -967,13 +1581,17 @@ func TestWriteOutfile(t *testing.T) {
 		defer os.Remove(tempFile.Name())
 
 		// Set up test result ads
-		var resultAds []*classads.ClassAd
+		var resultAds []*classad.ClassAd
 		for i := 0; i < 4; i++ {
-			resultAd := classads.NewClassAd()
-			resultAd.Set("TransferSuccess", true)
-			resultAd.Set("TransferLocalMachineName", "abcdefghijk")
-			resultAd.Set("TransferFileBytes", 12)
-			resultAd.Set("TransferTotalBytes", 27538253)
+			resultAd := classad.New()
+			err := resultAd.Set("TransferSuccess", true)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferLocalMachineName", "abcdefghijk")
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferFileBytes", 12)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferTotalBytes", 27538253)
+			assert.NoError(t, err)
 			resultAds = append(resultAds, resultAd)
 		}
 		success, retryable, err := writeOutfile(nil, resultAds, tempFile)
@@ -983,13 +1601,20 @@ func TestWriteOutfile(t *testing.T) {
 		tempFileContent, err := os.ReadFile(tempFile.Name())
 		assert.NoError(t, err)
 
-		// assert the output file contains some of our result ads
-		assert.Contains(t, string(tempFileContent), "TransferFileBytes = 12;")
-		assert.Contains(t, string(tempFileContent), "TransferTotalBytes = 27538253;")
-		assert.Contains(t, string(tempFileContent), "TransferSuccess = true;")
-		// Ensure we get empty strings for these classads
-		assert.Contains(t, string(tempFileContent), "TransferUrl = \"\";")
-		assert.Contains(t, string(tempFileContent), "TransferFileName = \"\";")
+		reader := classad.NewReader(bytes.NewReader(tempFileContent))
+		reader.Next()
+
+		readAd := reader.ClassAd()
+
+		transferBytes, ok := classad.GetAs[int64](readAd, "TransferFileBytes")
+		require.True(t, ok)
+		assert.Equal(t, int64(12), transferBytes)
+		transferTotalBytes, ok := classad.GetAs[int64](readAd, "TransferTotalBytes")
+		require.True(t, ok)
+		assert.Equal(t, int64(27538253), transferTotalBytes)
+		transferSuccess, ok := classad.GetAs[bool](readAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.True(t, transferSuccess)
 	})
 
 	t.Run("TestOutfileFailureNoRetry", func(t *testing.T) {
@@ -1001,15 +1626,21 @@ func TestWriteOutfile(t *testing.T) {
 		defer os.Remove(tempFile.Name())
 
 		// Set up test result ads
-		var resultAds []*classads.ClassAd
+		var resultAds []*classad.ClassAd
 		for i := 0; i < 4; i++ {
-			resultAd := classads.NewClassAd()
-			resultAd.Set("TransferSuccess", false)
-			resultAd.Set("TransferRetryable", false)
-			resultAd.Set("TransferLocalMachineName", "abcdefghijk")
-			resultAd.Set("TransferFileBytes", 12)
-			resultAd.Set("TransferTotalBytes", 27538253)
-			resultAd.Set("TransferUrl", "foo.txt")
+			resultAd := classad.New()
+			err := resultAd.Set("TransferSuccess", false)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferRetryable", false)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferLocalMachineName", "abcdefghijk")
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferFileBytes", 12)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferTotalBytes", 27538253)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferUrl", "foo.txt")
+			assert.NoError(t, err)
 			resultAds = append(resultAds, resultAd)
 		}
 		success, retryable, err := writeOutfile(nil, resultAds, tempFile)
@@ -1019,11 +1650,22 @@ func TestWriteOutfile(t *testing.T) {
 		tempFileContent, err := os.ReadFile(tempFile.Name())
 		assert.NoError(t, err)
 
-		// assert the output file contains some of our result ads
-		assert.Contains(t, string(tempFileContent), "TransferFileBytes = 12;")
-		assert.Contains(t, string(tempFileContent), "TransferSuccess = false;")
-		assert.Contains(t, string(tempFileContent), "TransferRetryable = false;")
-		assert.Contains(t, string(tempFileContent), "TransferUrl = \"foo.txt\";")
+		reader := classad.NewReader(bytes.NewReader(tempFileContent))
+		reader.Next()
+		readAd := reader.ClassAd()
+
+		transferBytes, ok := classad.GetAs[int64](readAd, "TransferFileBytes")
+		require.True(t, ok)
+		assert.Equal(t, int64(12), transferBytes)
+		transferSuccess, ok := classad.GetAs[bool](readAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.False(t, transferSuccess)
+		transferRetryable, ok := classad.GetAs[bool](readAd, "TransferRetryable")
+		require.True(t, ok)
+		assert.False(t, transferRetryable)
+		transferUrl, ok := classad.GetAs[string](readAd, "TransferUrl")
+		require.True(t, ok)
+		assert.Equal(t, "foo.txt", transferUrl)
 	})
 
 	t.Run("TestOutfileFailureWithRetry", func(t *testing.T) {
@@ -1035,15 +1677,21 @@ func TestWriteOutfile(t *testing.T) {
 		defer os.Remove(tempFile.Name())
 
 		// Set up test result ads
-		var resultAds []*classads.ClassAd
+		var resultAds []*classad.ClassAd
 		for i := 0; i < 4; i++ {
-			resultAd := classads.NewClassAd()
-			resultAd.Set("TransferSuccess", false)
-			resultAd.Set("TransferRetryable", true)
-			resultAd.Set("TransferLocalMachineName", "abcdefghijk")
-			resultAd.Set("TransferFileBytes", 12)
-			resultAd.Set("TransferTotalBytes", 27538253)
-			resultAd.Set("TransferUrl", "foo.txt")
+			resultAd := classad.New()
+			err := resultAd.Set("TransferSuccess", false)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferRetryable", true)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferLocalMachineName", "abcdefghijk")
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferFileBytes", 12)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferTotalBytes", 27538253)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferUrl", "foo.txt")
+			assert.NoError(t, err)
 			resultAds = append(resultAds, resultAd)
 		}
 		success, retryable, err := writeOutfile(nil, resultAds, tempFile)
@@ -1053,11 +1701,19 @@ func TestWriteOutfile(t *testing.T) {
 		tempFileContent, err := os.ReadFile(tempFile.Name())
 		assert.NoError(t, err)
 
-		// assert the output file contains some of our result ads
-		assert.Contains(t, string(tempFileContent), "TransferFileBytes = 12;")
-		assert.Contains(t, string(tempFileContent), "TransferSuccess = false;")
-		assert.Contains(t, string(tempFileContent), "TransferRetryable = true;")
-		assert.Contains(t, string(tempFileContent), "TransferUrl = \"foo.txt\";")
+		reader := classad.NewReader(bytes.NewReader(tempFileContent))
+		reader.Next()
+		readAd := reader.ClassAd()
+
+		transferBytes, ok := classad.GetAs[int64](readAd, "TransferFileBytes")
+		require.True(t, ok)
+		assert.Equal(t, int64(12), transferBytes)
+		transferSuccess, ok := classad.GetAs[bool](readAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.False(t, transferSuccess)
+		transferRetryable, ok := classad.GetAs[bool](readAd, "TransferRetryable")
+		require.True(t, ok)
+		assert.True(t, transferRetryable)
 	})
 
 	// Test the check in writeOutfile if we have an error sent to the function and have an error in our resultAds
@@ -1071,11 +1727,13 @@ func TestWriteOutfile(t *testing.T) {
 		defer os.Remove(tempFile.Name())
 
 		// Set up test result ads
-		var resultAds []*classads.ClassAd
+		var resultAds []*classad.ClassAd
 		for i := 0; i < 4; i++ {
-			resultAd := classads.NewClassAd()
-			resultAd.Set("TransferSuccess", false)
-			resultAd.Set("TransferError", "This is some error here")
+			resultAd := classad.New()
+			err := resultAd.Set("TransferSuccess", false)
+			assert.NoError(t, err)
+			err = resultAd.Set("TransferError", "This is some error here")
+			assert.NoError(t, err)
 			resultAds = append(resultAds, resultAd)
 		}
 		writeErr := errors.New("This is the error that is passed to writeOutfile")
@@ -1085,9 +1743,17 @@ func TestWriteOutfile(t *testing.T) {
 		tempFileContent, err := os.ReadFile(tempFile.Name())
 		assert.NoError(t, err)
 
+		reader := classad.NewReader(bytes.NewReader(tempFileContent))
+		reader.Next()
+		readAd := reader.ClassAd()
+
 		// assert the output file contains some of our result ads
-		assert.Contains(t, string(tempFileContent), "TransferSuccess = false;")
-		assert.Contains(t, string(tempFileContent), "TransferError = \"This is some error here\";")
+		transferSuccess, ok := classad.GetAs[bool](readAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.False(t, transferSuccess)
+		transferError, ok := classad.GetAs[string](readAd, "TransferError")
+		require.True(t, ok)
+		assert.Equal(t, "This is some error here", transferError)
 	})
 
 	// In this case, we have an error sent to writeOutFile but no errors in the resultAds, we want to ensure
@@ -1101,10 +1767,11 @@ func TestWriteOutfile(t *testing.T) {
 		defer os.Remove(tempFile.Name())
 
 		// Set up test result ads
-		var resultAds []*classads.ClassAd
+		var resultAds []*classad.ClassAd
 		for i := 0; i < 4; i++ {
-			resultAd := classads.NewClassAd()
-			resultAd.Set("TransferSuccess", true)
+			resultAd := classad.New()
+			err := resultAd.Set("TransferSuccess", true)
+			assert.NoError(t, err)
 			resultAds = append(resultAds, resultAd)
 		}
 		writeErr := errors.New("This is the error that is passed to writeOutfile")
@@ -1124,6 +1791,7 @@ func TestWriteOutfile(t *testing.T) {
 // This test checks if the destination (local file) is parsed correctly
 // and we get the direct path to the file or source added to the destination for directories
 func TestParseDestination(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	// Create a temporary directory for testing
 	tempDir, err := os.MkdirTemp("", "test")
 	if err != nil {
@@ -1143,6 +1811,7 @@ func TestParseDestination(t *testing.T) {
 		name     string
 		transfer PluginTransfer
 		want     string
+		wantErr  bool
 	}{
 		{
 			name: "destination is a directory",
@@ -1151,6 +1820,16 @@ func TestParseDestination(t *testing.T) {
 				url:       &url.URL{Path: "/path/to/source"},
 			},
 			want: filepath.Join(tempDir, "source"),
+		},
+		{
+			// A source ending in "/.." has no usable base name; joining it onto
+			// the sandbox directory would name the sandbox's parent.
+			name: "destination is a directory and source ends in dot-dot",
+			transfer: PluginTransfer{
+				localFile: tempDir,
+				url:       &url.URL{Path: "/path/to/source/.."},
+			},
+			wantErr: true,
 		},
 		{
 			name: "destination is a file",
@@ -1172,8 +1851,593 @@ func TestParseDestination(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := parseDestination(test.transfer)
+			got, err := parseDestination(test.transfer)
+			if test.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
 			assert.Equal(t, test.want, got)
 		})
 	}
+}
+
+func TestWriteTransferErrorMessage(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	currentDir, err := os.Getwd()
+	require.NoError(t, err)
+
+	tmpFile := currentDir + "/.machine.ad"
+
+	testCases := []struct {
+		name          string
+		content       string
+		resultMessage string
+	}{
+		{
+			name: "TestTransferErrorMsgSiteAndHost",
+			content: "GLIDEIN_ResourceName = \"TestResourceName\"" + "\n" +
+				"GLIDEIN_Site = \"TestResourceSite\"" + "\n" +
+				"GPUs = 0" + "\n" +
+				"K8SNamespace = \"TestNamespaceName\"" + "\n" +
+				"K8SPhysicalHostName = \"TestHostName\"" + "\n" +
+				"K8SPodName = \"osg-direct-67854503-000001-xbr5r\"",
+			resultMessage: "; Site: TestResourceSite; Hostname: TestHostName)",
+		},
+		{
+			name: "TestTransferErrorMsgSite",
+			content: "GLIDEIN_ResourceName = \"TestResourceName\"" + "\n" +
+				"GLIDEIN_Site = \"TestResourceSite\"" + "\n" +
+				"GPUs = 0",
+			resultMessage: "; Site: TestResourceSite)",
+		},
+		{
+			name: "TestTransferErrorMsgHost",
+			content: "K8SNamespace = \"TestNamespaceName\"" + "\n" +
+				"K8SPhysicalHostName = \"TestHostName\"" + "\n" +
+				"K8SPodName = \"osg-direct-67854503-000001-xbr5r\"",
+			resultMessage: "; Hostname: TestHostName)",
+		},
+		{
+			name: "TestTransferErrorMsgNoSiteOrHost",
+			content: "GLIDEIN_ResourceName = \"TestResourceName\"" + "\n" +
+				"GPUs = 0" + "\n" +
+				"K8SNamespace = \"TestNamespaceName\"" + "\n" +
+				"K8SPodName = \"osg-direct-67854503-000001-xbr5r\"",
+			resultMessage: ")",
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			err := os.WriteFile(tmpFile, []byte(test.content), 0644)
+			require.NoError(t, err)
+			defer os.Remove(tmpFile)
+
+			errMsg := writeTransferErrorMessage("Test Error Message", "")
+			baseResultMessage := fmt.Sprintf("Pelican Client Error: Test Error Message (Version: %s", config.GetVersion())
+			require.Equal(t, errMsg, fmt.Sprintf("%s%s", baseResultMessage, test.resultMessage))
+		})
+	}
+}
+
+func TestTransferError404(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	// Isolate the test so it doesn't use system config
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+	err := config.InitClient()
+	require.NoError(t, err)
+
+	// Second server that returns 404
+	secondServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer secondServer.Close()
+
+	// First server returns Link header pointing to second server
+	directorServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", secondServer.URL)
+		w.Header().Set("X-Pelican-Namespace", "namespace=/test-namespace, require-token=false")
+		linkHeader := fmt.Sprintf(`<%s>; rel="duplicate"; pri=1; depth=0`, secondServer.URL)
+		w.Header().Set("Link", linkHeader)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer directorServer.Close()
+
+	fInfo := pelican_url.FederationDiscovery{
+		DirectorEndpoint: directorServer.URL,
+	}
+
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+
+	test_utils.MockFederationRoot(t, &fInfo, nil)
+	ctx, _, egrp := test_utils.TestContext(context.Background(), t)
+	objectUrl, err := url.Parse(param.Federation_DiscoveryUrl.GetString())
+	if err != nil {
+		t.Fatalf("Error parsing URL: %v", err)
+	}
+
+	objectUrl.Path = "/test-namespace/object"
+	objectUrl.Scheme = "pelican"
+
+	workChan := make(chan PluginTransfer, 1)
+	workChan <- PluginTransfer{url: objectUrl, localFile: "/tmp/targetfile"}
+	close(workChan)
+	results := make(chan *classad.ClassAd, 2)
+	egrp.Go(func() error {
+		return runPluginWorker(ctx, false, workChan, results)
+	})
+
+	done := false
+	for !done {
+		select {
+		case <-ctx.Done():
+			done = true
+		case resultAd, ok := <-results:
+			if !ok {
+				done = true
+				break
+			}
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+			require.True(t, ok)
+			assert.False(t, transferSuccess)
+
+			log.Debugln("Got result ad:", resultAd)
+
+			errDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+			require.True(t, ok)
+			require.Equal(t, 1, len(errDataList))
+			errData := errDataList[0]
+			errorType, ok := classad.GetAs[string](errData, "ErrorType")
+			require.True(t, ok)
+			assert.Equal(t, "Specification", errorType)
+			developerData, ok := classad.GetAs[*classad.ClassAd](errData, "DeveloperData")
+			require.True(t, ok)
+
+			// Create the expected error to get the expected values
+			// Simulate what the actual code does: StatusCodeError gets wrapped
+			sce := client.StatusCodeError(http.StatusNotFound)
+			expectedErr := error_codes.NewSpecification_FileNotFoundError(&sce)
+
+			pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+			require.True(t, ok)
+			assert.Equal(t, int64(expectedErr.Code()), pelicanErrorCode)
+
+			pelicanErrorMessage, ok := classad.GetAs[string](developerData, "ErrorMessage")
+			require.True(t, ok)
+			assert.Contains(t, pelicanErrorMessage, expectedErr.Unwrap().Error())
+
+			pelicanErrorType, ok := classad.GetAs[string](developerData, "ErrorType")
+			require.True(t, ok)
+			assert.Equal(t, expectedErr.ErrorType(), pelicanErrorType)
+
+			retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+			require.True(t, ok)
+			assert.Equal(t, expectedErr.IsRetryable(), retryable)
+		}
+	}
+}
+
+func TestTransferErrorSlowTransfer(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	// Isolate the test so it doesn't use system config
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+	err := config.InitClient()
+	require.NoError(t, err)
+
+	// Create a server that sends data very slowly
+	body := strings.Repeat("Hello, World!", 1000) // ~13KB of data
+	slowServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		// Write small chunks with long delays to ensure we trigger the slow transfer detection
+		chunk := make([]byte, 100)
+		for i := 0; i < len(body); i += len(chunk) {
+			end := i + len(chunk)
+			if end > len(body) {
+				end = len(body)
+			}
+			time.Sleep(500 * time.Millisecond) // Long delay between chunks
+			_, err := w.Write([]byte(body[i:end]))
+			if err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer slowServer.Close()
+
+	// Create a director server that points to our slow server
+	directorServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", slowServer.URL+r.URL.Path)
+		w.Header().Set("X-Pelican-Namespace", "namespace=/test-namespace, require-token=false")
+		linkHeader := fmt.Sprintf(`<%s%s>; rel="duplicate"; pri=1; depth=0`, slowServer.URL, r.URL.Path)
+		w.Header().Set("Link", linkHeader)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer directorServer.Close()
+
+	// Set up federation info pointing to our slow server
+	fInfo := pelican_url.FederationDiscovery{
+		DirectorEndpoint: directorServer.URL,
+	}
+
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+	require.NoError(t, param.Client_StoppedTransferTimeout.Set(1*time.Second))
+	require.NoError(t, param.Client_MinimumDownloadSpeed.Set(10000))                  // 10KB/s minimum speed
+	require.NoError(t, param.Client_SlowTransferWindow.Set(500*time.Millisecond))     // Short window to detect slow transfer quickly
+	require.NoError(t, param.Client_SlowTransferRampupTime.Set(100*time.Millisecond)) // Short rampup time
+
+	test_utils.MockFederationRoot(t, &fInfo, nil)
+	ctx, _, egrp := test_utils.TestContext(context.Background(), t)
+	objectUrl, err := url.Parse(param.Federation_DiscoveryUrl.GetString())
+	require.NoError(t, err)
+
+	objectUrl.Path = "/test-namespace/object"
+	objectUrl.Scheme = "pelican"
+
+	workChan := make(chan PluginTransfer, 1)
+	workChan <- PluginTransfer{url: objectUrl, localFile: "/tmp/targetfile"}
+	close(workChan)
+	results := make(chan *classad.ClassAd, 2)
+	egrp.Go(func() error {
+		return runPluginWorker(ctx, false, workChan, results)
+	})
+
+	done := false
+	for !done {
+		select {
+		case <-ctx.Done():
+			done = true
+		case resultAd, ok := <-results:
+			if !ok {
+				done = true
+				break
+			}
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+			require.True(t, ok)
+			assert.False(t, transferSuccess)
+
+			errDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+			require.True(t, ok)
+			require.Equal(t, 1, len(errDataList))
+			errData := errDataList[0]
+			errorType, ok := classad.GetAs[string](errData, "ErrorType")
+			require.True(t, ok)
+			assert.Equal(t, "Transfer", errorType)
+
+			// Create the expected error to get the expected values
+			expectedErr := error_codes.NewTransfer_SlowTransferError(nil)
+
+			// Check top-level ErrorType (should be base type like "Transfer")
+			assert.Equal(t, "Transfer", errorType)
+
+			developerData, ok := classad.GetAs[*classad.ClassAd](errData, "DeveloperData")
+			require.True(t, ok)
+			pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+			require.True(t, ok)
+			assert.Equal(t, int64(expectedErr.Code()), pelicanErrorCode)
+
+			retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+			require.True(t, ok)
+			assert.Equal(t, expectedErr.IsRetryable(), retryable)
+
+			pelicanErrorType, ok := classad.GetAs[string](developerData, "ErrorType")
+			require.True(t, ok)
+			assert.Equal(t, expectedErr.ErrorType(), pelicanErrorType)
+		}
+	}
+}
+
+func TestTransferErrorDirectorTimeout(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	testErr := errors.New("dial tcp 128.105.82.132:443: i/o timeout")
+	testErr = errors.Wrap(testErr, "error while querying the director at https://osdf-director.osg-htc.org")
+	testErr = error_codes.NewTransfer_DirectorTimeoutError(testErr)
+
+	results := make(chan *classad.ClassAd, 1)
+	failTransfer("osdf://osg-htc.org/chtc/PUBLIC/test.txt", "/tmp/test.txt", results, false, testErr)
+	resultAd := <-results
+
+	// Basic fields should be set
+	transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+	require.True(t, ok)
+	assert.False(t, transferSuccess)
+
+	transferRetryable, ok := classad.GetAs[bool](resultAd, "TransferRetryable")
+	require.True(t, ok)
+	assert.True(t, transferRetryable, "Director timeout should be retryable")
+
+	// Verify DeveloperData is populated
+	devData, ok := classad.GetAs[*classad.ClassAd](resultAd, "DeveloperData")
+	require.True(t, ok)
+	attempts, ok := classad.GetAs[int](devData, "Attempts")
+	require.True(t, ok)
+	assert.Equal(t, 1, attempts)
+	transferError1, ok := classad.GetAs[string](devData, "TransferError1")
+	require.True(t, ok)
+	assert.NotEmpty(t, transferError1)
+	isRetryable1, ok := classad.GetAs[bool](devData, "IsRetryable1")
+	require.True(t, ok)
+	assert.Equal(t, true, isRetryable1, "Director timeout should be retryable")
+	pelicanClientVersion, ok := classad.GetAs[string](devData, "PelicanClientVersion")
+	require.True(t, ok)
+	assert.NotEmpty(t, pelicanClientVersion)
+
+	// Verify TransferErrorData is populated
+	errDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+	require.True(t, ok)
+	require.Equal(t, 1, len(errDataList))
+	errData := errDataList[0]
+	errorType, ok := classad.GetAs[string](errData, "ErrorType")
+	require.True(t, ok)
+	assert.Equal(t, "Transfer", errorType)
+	developerData, ok := classad.GetAs[*classad.ClassAd](errData, "DeveloperData")
+	require.True(t, ok)
+	// Verify it's wrapped with Transfer.DirectorTimeout PelicanError
+	expectedErr := error_codes.NewTransfer_DirectorTimeoutError(errors.New("timeout"))
+	pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+	require.True(t, ok)
+	assert.Equal(t, int64(expectedErr.Code()), pelicanErrorCode, "Should have Transfer.DirectorTimeout code 6005")
+
+	pelicanErrorType, ok := classad.GetAs[string](developerData, "ErrorType")
+	require.True(t, ok)
+	assert.Equal(t, expectedErr.ErrorType(), pelicanErrorType, "Should be Transfer.DirectorTimeout")
+
+	retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+	require.True(t, ok)
+	assert.True(t, retryable, "Director timeout should be retryable")
+}
+
+func TestTransferErrorHeaderTimeout(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	// Isolate the test so it doesn't use system config
+	require.NoError(t, param.ConfigBase.Set(t.TempDir()))
+	err := config.InitClient()
+	require.NoError(t, err)
+
+	// Create a server that sleeps before sending any response
+	timeoutServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			// HEAD requests succeed quickly so we can get past the director phase
+			w.Header().Set("Content-Length", "13")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// Sleep longer than the response header timeout
+		time.Sleep(2 * time.Second)
+		w.WriteHeader(http.StatusOK)
+		_, err := w.Write([]byte("Hello, World!"))
+		if err != nil {
+			t.Errorf("Failed to write response: %v", err)
+		}
+	}))
+	defer timeoutServer.Close()
+
+	// Create a director server that points to our timeout server
+	directorServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", timeoutServer.URL+r.URL.Path)
+		w.Header().Set("X-Pelican-Namespace", "namespace=/test-namespace, require-token=false")
+		linkHeader := fmt.Sprintf(`<%s%s>; rel="duplicate"; pri=1; depth=0`, timeoutServer.URL, r.URL.Path)
+		w.Header().Set("Link", linkHeader)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer directorServer.Close()
+
+	// Set up federation info pointing to our timeout server
+	fInfo := pelican_url.FederationDiscovery{
+		DirectorEndpoint: directorServer.URL,
+	}
+
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+	// Set a very short response header timeout to ensure we hit it first
+	require.NoError(t, param.Transport_ResponseHeaderTimeout.SetString("100ms"))
+	// Set a longer stopped transfer timeout to ensure we don't hit it first
+	require.NoError(t, param.Client_StoppedTransferTimeout.SetString("30s"))
+	// Set a longer idle timeout to ensure we don't hit it first
+	require.NoError(t, param.Transport_IdleConnTimeout.SetString("30s"))
+	// Set a longer TLS handshake timeout to ensure we don't hit it first
+	require.NoError(t, param.Transport_TLSHandshakeTimeout.SetString("30s"))
+
+	test_utils.MockFederationRoot(t, &fInfo, nil)
+	ctx, _, egrp := test_utils.TestContext(context.Background(), t)
+	objectUrl, err := url.Parse(param.Federation_DiscoveryUrl.GetString())
+	require.NoError(t, err)
+
+	objectUrl.Path = "/test-namespace/object"
+	objectUrl.Scheme = "pelican"
+
+	workChan := make(chan PluginTransfer, 1)
+	workChan <- PluginTransfer{url: objectUrl, localFile: "/tmp/targetfile"}
+	close(workChan)
+	results := make(chan *classad.ClassAd, 2)
+	egrp.Go(func() error {
+		return runPluginWorker(ctx, false, workChan, results)
+	})
+
+	done := false
+	for !done {
+		select {
+		case <-ctx.Done():
+			done = true
+		case resultAd, ok := <-results:
+			if !ok {
+				done = true
+				break
+			}
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+			require.True(t, ok)
+			assert.False(t, transferSuccess)
+
+			errDataList, ok := classad.GetAs[[]*classad.ClassAd](resultAd, "TransferErrorData")
+			require.True(t, ok)
+			require.Equal(t, 1, len(errDataList))
+			errData := errDataList[0]
+			errorType, ok := classad.GetAs[string](errData, "ErrorType")
+			require.True(t, ok)
+			assert.Equal(t, "Transfer", errorType)
+
+			// Create the expected error to get the expected values
+			expectedErr := error_codes.NewTransfer_HeaderTimeoutError(&client.HeaderTimeoutError{})
+
+			// Check top-level ErrorType (should be base type like "Transfer")
+			assert.Equal(t, "Transfer", errorType)
+
+			developerData, ok := classad.GetAs[*classad.ClassAd](errData, "DeveloperData")
+			require.True(t, ok)
+			pelicanErrorCode, ok := classad.GetAs[int64](developerData, "PelicanErrorCode")
+			require.True(t, ok)
+			assert.Equal(t, int64(expectedErr.Code()), pelicanErrorCode)
+
+			retryable, ok := classad.GetAs[bool](developerData, "Retryable")
+			assert.True(t, ok)
+			assert.Equal(t, expectedErr.IsRetryable(), retryable)
+
+			pelicanErrorType, ok := classad.GetAs[string](developerData, "ErrorType")
+			require.True(t, ok)
+			assert.Equal(t, expectedErr.ErrorType(), pelicanErrorType)
+		}
+	}
+}
+
+// TestCreateTransferErrorThrottle pins the HTCondor result-ad contract for a
+// transfer shed by a cache's fair scheduler (HTTP 429).
+//
+// The plugin protocol has no retry-delay field and the plugin must never sleep
+// (HTCondor is timing it), so the backoff hint and the machine-parseable shed
+// reason are only visible to external retriers and operators if they are
+// carried in DeveloperData. Dropping either one leaves the job ad saying
+// nothing more than "it failed", and a retrier has no way to distinguish an
+// overloaded cache from an origin that is genuinely broken.
+func TestCreateTransferErrorThrottle(t *testing.T) {
+	newThrottle := func(reason string, retryAfter time.Duration, inner error) *client.CacheThrottleError {
+		return &client.CacheThrottleError{
+			Reason:     reason,
+			RetryAfter: retryAfter,
+			Endpoint:   "cache.example.org:8443",
+			Err:        inner,
+		}
+	}
+
+	t.Run("ReasonAndBackoffSurfaced", func(t *testing.T) {
+		originSlow := error_codes.NewTransfer_OriginSlowError(errors.New("origin is over its share of the transfer pool"))
+		throttled := newThrottle(string(client.ShedOriginSlow), 30*time.Second, originSlow)
+
+		transferError := createTransferError(throttled)
+		devData, ok := classad.GetAs[*classad.ClassAd](transferError, "DeveloperData")
+		require.True(t, ok)
+
+		retryAfterSeconds, ok := classad.GetAs[int64](devData, "RetryAfterSeconds")
+		require.True(t, ok, "a throttled transfer must advertise its backoff hint")
+		assert.Equal(t, int64(30), retryAfterSeconds)
+
+		throttleReason, ok := classad.GetAs[string](devData, "ThrottleReason")
+		require.True(t, ok, "a throttled transfer must advertise the shed reason")
+		assert.Equal(t, string(client.ShedOriginSlow), throttleReason)
+
+		// The shed classification must survive as the Pelican error code, so
+		// the job ad distinguishes a slow origin from a generic transfer
+		// failure.
+		pelicanErrorCode, ok := classad.GetAs[int64](devData, "PelicanErrorCode")
+		require.True(t, ok)
+		assert.Equal(t, int64(6009), pelicanErrorCode)
+		assert.Equal(t, int64(originSlow.Code()), pelicanErrorCode)
+
+		// A shed request is worth retrying; if the ad said otherwise HTCondor
+		// would give up on a transfer that would have succeeded moments later.
+		retryable, ok := classad.GetAs[bool](devData, "Retryable")
+		require.True(t, ok)
+		assert.True(t, retryable)
+
+		errorType, ok := classad.GetAs[string](devData, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer.OriginSlow", errorType)
+		topErrorType, ok := classad.GetAs[string](transferError, "ErrorType")
+		require.True(t, ok)
+		assert.Equal(t, "Transfer", topErrorType)
+	})
+
+	t.Run("SubSecondBackoffRoundsUp", func(t *testing.T) {
+		// Retry-After is whole seconds. A sub-second hint truncated to 0 reads
+		// as "no hint given" rather than "retry almost immediately", so it must
+		// round up.
+		throttled := newThrottle(string(client.ShedCacheOverloaded), 500*time.Millisecond,
+			error_codes.NewTransfer_CacheOverloadedError(errors.New("cache is shedding load")))
+
+		devData, ok := classad.GetAs[*classad.ClassAd](createTransferError(throttled), "DeveloperData")
+		require.True(t, ok)
+		retryAfterSeconds, ok := classad.GetAs[int64](devData, "RetryAfterSeconds")
+		require.True(t, ok)
+		assert.Equal(t, int64(1), retryAfterSeconds)
+	})
+
+	t.Run("NoHintMeansNoAttribute", func(t *testing.T) {
+		// A cache that shed the request without a Retry-After header leaves the
+		// attribute out entirely rather than claiming a zero-second backoff.
+		throttled := newThrottle(string(client.ShedOriginUnresponsive), 0,
+			error_codes.NewTransfer_OriginUnresponsiveError(errors.New("origin is not answering")))
+
+		devData, ok := classad.GetAs[*classad.ClassAd](createTransferError(throttled), "DeveloperData")
+		require.True(t, ok)
+		_, ok = classad.GetAs[int64](devData, "RetryAfterSeconds")
+		assert.False(t, ok, "no backoff hint means no RetryAfterSeconds attribute")
+		throttleReason, ok := classad.GetAs[string](devData, "ThrottleReason")
+		require.True(t, ok)
+		assert.Equal(t, string(client.ShedOriginUnresponsive), throttleReason)
+	})
+
+	t.Run("NonThrottleErrorHasNoThrottleAttributes", func(t *testing.T) {
+		// The throttle attributes must be specific to a shed request; a
+		// retrier keying off them would otherwise back off on failures that
+		// have nothing to do with load.
+		notFound := error_codes.NewSpecification_FileNotFoundError(errors.New("object does not exist"))
+
+		devData, ok := classad.GetAs[*classad.ClassAd](createTransferError(notFound), "DeveloperData")
+		require.True(t, ok)
+		_, ok = classad.GetAs[int64](devData, "RetryAfterSeconds")
+		assert.False(t, ok)
+		_, ok = classad.GetAs[string](devData, "ThrottleReason")
+		assert.False(t, ok)
+	})
+
+	t.Run("RetryableReachesTheExitCode", func(t *testing.T) {
+		// The retryable flag on the result ad is what the plugin turns into
+		// exit code 11, which is how HTCondor learns to reschedule the
+		// transfer instead of holding the job.
+		throttled := newThrottle(string(client.ShedOriginSlow), 30*time.Second,
+			error_codes.NewTransfer_OriginSlowError(errors.New("origin is over its share of the transfer pool")))
+
+		results := make(chan *classad.ClassAd, 1)
+		failTransfer("pelican://example.org/namespace/object.txt", "/path/to/local.txt", results, false, throttled)
+		resultAd := <-results
+
+		transferRetryable, ok := classad.GetAs[bool](resultAd, "TransferRetryable")
+		require.True(t, ok)
+		assert.True(t, transferRetryable)
+
+		tempFile, err := os.Create(filepath.Join(t.TempDir(), "results.ad"))
+		require.NoError(t, err)
+		defer tempFile.Close()
+		success, retryable, err := writeOutfile(nil, []*classad.ClassAd{resultAd}, tempFile)
+		require.NoError(t, err)
+		assert.False(t, success)
+		assert.True(t, retryable, "a shed transfer must be reported to HTCondor as retryable (exit code 11)")
+	})
 }

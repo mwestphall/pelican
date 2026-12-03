@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -22,10 +22,12 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,25 +57,16 @@ func WriteCABundle(filename string) (int, error) {
 		return 0, nil
 	}
 
-	dir := filepath.Dir(filename)
-	base := filepath.Base(filename)
-	file, err := os.CreateTemp(dir, base)
-	if err != nil {
-		return -1, errors.Wrap(err, "Unable to create CA bundle temporary file")
-	}
-	defer file.Close()
-	if err = os.Chmod(file.Name(), 0644); err != nil {
-		return -1, errors.Wrap(err, "Failed to chmod CA bundle temporary file")
-	}
-
-	for _, root := range roots {
-		if err = pem.Encode(file, &pem.Block{Type: "CERTIFICATE", Bytes: root.Raw}); err != nil {
-			return -1, errors.Wrap(err, "Failed to write CA into bundle")
+	err = WriteFileAtomicFrom(filename, 0644, func(w io.Writer) error {
+		for _, root := range roots {
+			if err := pem.Encode(w, &pem.Block{Type: "CERTIFICATE", Bytes: root.Raw}); err != nil {
+				return errors.Wrap(err, "Failed to write CA into bundle")
+			}
 		}
-	}
-
-	if err := os.Rename(file.Name(), filename); err != nil {
-		return -1, errors.Wrapf(err, "Failed to move temporary CA bundle to final location (%v)", filename)
+		return nil
+	})
+	if err != nil {
+		return -1, errors.Wrapf(err, "Unable to write CA bundle to %v", filename)
 	}
 
 	return len(roots), nil
@@ -237,4 +230,38 @@ func isSameDirSymlink(f fs.DirEntry, dir string) bool {
 	}
 	target, err := os.Readlink(filepath.Join(dir, f.Name()))
 	return err == nil && !strings.Contains(target, "/")
+}
+
+// CheckClientAuthEKU parses pemBytes and returns an error if the first
+// certificate in the chain does not include the TLS clientAuth Extended Key
+// Usage (EKU). This is called when Cache.DisableClientX509 is false so that
+// a missing EKU causes a fatal startup error.
+// Only the leaf certificate is inspected because that is the one sent to the peer.
+func CheckClientAuthEKU(certFile string, pemBytes []byte) error {
+	for len(pemBytes) > 0 {
+		var block *pem.Block
+		block, pemBytes = pem.Decode(pemBytes)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return errors.Wrap(err, "failed to parse certificate for EKU check")
+		}
+		if slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+			return nil // cert is fine
+		}
+		return errors.Errorf(
+			"%s is false, but the TLS certificate at %s does not "+
+				"include the clientAuth Extended Key Usage "+
+				"Popular CAs such as Let's Encrypt no longer issue certificates with clientAuth, "+
+				"which will cause SSL errors when the Cache fetches objects from Origins. "+
+				"Set %s to true (the default) or provide a certificate "+
+				"that explicitly includes the clientAuth EKU.",
+			param.Cache_DisableClientX509.GetName(), certFile, param.Cache_DisableClientX509.GetName())
+	}
+	return nil
 }

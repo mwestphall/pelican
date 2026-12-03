@@ -1,21 +1,14 @@
 'use client';
 
 import {
-  useContext,
   ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
   useMemo,
   useState,
-  useEffect,
-  useCallback,
 } from 'react';
-import {
-  Box,
-  Button,
-  IconButton,
-  MenuItem,
-  Select,
-  Typography,
-} from '@mui/material';
+import { Box, Button, Grid, MenuItem, Select, Typography } from '@mui/material';
 import { DateTimePicker } from '@mui/x-date-pickers';
 import { KeyboardArrowLeft, KeyboardArrowRight } from '@mui/icons-material';
 
@@ -39,24 +32,27 @@ export const GraphOverlay = ({ children }: { children: ReactNode }) => {
 
   const format = useMemo(() => {
     return getFormatString([graphContext.time, graphStart]);
-  }, [graphContext.time, graphContext]);
+  }, [graphContext.time, graphStart]);
 
-  const handleKeydown = useCallback((e: KeyboardEvent) => {
-    switch (e.key) {
-      case 'ArrowLeft':
-        dispatch({ type: 'decrementTimeByRange' });
-        break;
-      case 'ArrowRight':
-        dispatch({ type: 'incrementTimeByRange' });
-        break;
-      case 'ArrowUp':
-        dispatch({ type: 'incrementRange' });
-        break;
-      case 'ArrowDown':
-        dispatch({ type: 'decrementRange' });
-        break;
-    }
-  }, []);
+  const handleKeydown = useCallback(
+    (e: KeyboardEvent) => {
+      switch (e.key) {
+        case 'ArrowLeft':
+          dispatch({ type: 'decrementTimeByRange' });
+          break;
+        case 'ArrowRight':
+          dispatch({ type: 'incrementTimeByRange' });
+          break;
+        case 'ArrowUp':
+          dispatch({ type: 'incrementRange' });
+          break;
+        case 'ArrowDown':
+          dispatch({ type: 'decrementRange' });
+          break;
+      }
+    },
+    [dispatch]
+  );
 
   // Capture arrow keys to adjust timeframe
   useEffect(() => {
@@ -66,7 +62,7 @@ export const GraphOverlay = ({ children }: { children: ReactNode }) => {
     return () => {
       document.removeEventListener('keydown', handleKeydown);
     };
-  }, []);
+  }, [dispatch, handleKeydown]);
 
   // Check that time is not a defined url param, update if it isn't
   useEffect(() => {
@@ -77,22 +73,35 @@ export const GraphOverlay = ({ children }: { children: ReactNode }) => {
         dispatch({ type: 'setTime', payload: DateTime.now() });
       }
     }
-  }, []);
+  }, [dispatch]);
 
   return (
     <>
-      <Box
-        display={'flex'}
-        justifyContent={'space-between'}
-        position={'sticky'}
-      >
-        <StringUpdateViewer>
-          {graphStart.toFormat(format)} - {graphContext.time.toFormat('f')}
-        </StringUpdateViewer>
-        <Box display={'flex'}>
-          <TimeRangeSelector />
-          <DateTimePickerWithArrows />
-        </Box>
+      <Box position={'sticky'}>
+        <Grid container justifyContent={'space-between'} alignItems={'center'}>
+          <Grid
+            size={{
+              xs: 12,
+              md: 'auto',
+            }}
+          >
+            <StringUpdateViewer>
+              {graphStart.toFormat(format)} - {graphContext.time.toFormat('f')}
+            </StringUpdateViewer>
+          </Grid>
+          <Grid
+            display={'flex'}
+            size={{
+              xs: 12,
+              md: 'auto',
+            }}
+          >
+            <Box display={'flex'} m={'auto'}>
+              <TimeRangeSelector />
+              <DateTimePickerWithArrows />
+            </Box>
+          </Grid>
+        </Grid>
       </Box>
       {children}
     </>
@@ -176,7 +185,10 @@ const DateTimePickerWithArrows = () => {
           onClick={() => {
             dispatch({ type: 'decrementTimeByRange' });
           }}
-          sx={{ height: '100%' }}
+          sx={{
+            height: '100%',
+            display: { xs: 'none', md: 'flex' },
+          }}
         >
           <KeyboardArrowLeft />
         </Button>
@@ -196,7 +208,10 @@ const DateTimePickerWithArrows = () => {
           onClick={() => {
             dispatch({ type: 'incrementTimeByRange' });
           }}
-          sx={{ height: '100%' }}
+          sx={{
+            height: '100%',
+            display: { xs: 'none', md: 'flex' },
+          }}
         >
           <KeyboardArrowRight />
         </Button>

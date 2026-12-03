@@ -2,7 +2,7 @@
 
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -34,7 +34,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -50,11 +49,12 @@ import (
 func setupPingEngine(t *testing.T, ctx context.Context, egrp *errgroup.Group) (chan bool, context.CancelFunc, string) {
 	dirname := t.TempDir()
 	server_utils.ResetTestState()
-	viper.Set("Logging.Level", "Debug")
-	viper.Set("ConfigDir", dirname)
-	viper.Set("Server.WebPort", 8444)
-	viper.Set("Origin.Port", 8443)
-	config.InitConfig()
+	require.NoError(t, param.Logging_Level.Set("Debug"))
+	require.NoError(t, param.ConfigBase.Set(dirname))
+	require.NoError(t, param.Server_WebPort.Set(8444))
+	require.NoError(t, param.Origin_Port.Set(8443))
+
+	test_utils.MockFederationRoot(t, nil, nil)
 	err := config.InitServer(ctx, server_structs.OriginType)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(ctx)
@@ -79,12 +79,12 @@ func setupPingEngine(t *testing.T, ctx context.Context, egrp *errgroup.Group) (c
 		return err
 	})
 
-	transport := *config.GetTransport()
+	transport := config.GetTransport().Clone()
 	transport.DialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
 		return net.Dial("unix", socketLocation)
 	}
 	httpc := http.Client{
-		Transport: &transport,
+		Transport: transport,
 	}
 
 	engineReady := false
@@ -112,6 +112,7 @@ func setupPingEngine(t *testing.T, ctx context.Context, egrp *errgroup.Group) (c
 // Test the engine startup, serving a single request using
 // TLS validation, then a clean shutdown.
 func TestRunEngine(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
@@ -132,6 +133,7 @@ func TestRunEngine(t *testing.T) {
 // Ensure that if the TLS certificate is updated on disk then new
 // connections will use the new version.
 func TestUpdateCert(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
@@ -160,7 +162,7 @@ func TestUpdateCert(t *testing.T) {
 	// First, compare the current fingerprint against that on disk
 	currentFingerprint := getCurrentFingerprint()
 
-	certFile := param.Server_TLSCertificate.GetString()
+	certFile := param.Server_TLSCertificateChain.GetString()
 	keyFile := param.Server_TLSKey.GetString()
 	getDiskFingerprint := func() [sha256.Size]byte {
 		diskCert, err := tls.LoadX509KeyPair(certFile, keyFile)

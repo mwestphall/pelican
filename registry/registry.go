@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -22,16 +22,13 @@
 //     including a web UI for interactive namespace registration, approval, and browsing.
 //   - It provides a CLI tool `./pelican namespace <command> <args>` to list, register, and delete a namespace
 //
-// To register a namespace, first spin up registry server by `./pelican registry serve -p <your-port-number>`, and then use either
+// To register a namespace, first spin up registry server by `./pelican-server registry serve -p <your-port-number>`, and then use either
 // the CLI tool or go to registry web UI at `https://localhost:<your-port-number>/view/`, and follow instructions for next steps.
 package registry
 
 import (
 	"context"
-	"crypto"
 	"crypto/ecdsa"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -48,12 +45,16 @@ import (
 	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/token"
 	"github.com/pelicanplatform/pelican/token_scopes"
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 var OIDC struct {
@@ -78,11 +79,6 @@ type Response struct {
 	DeviceCode              string `json:"device_code"`
 }
 
-type TokenResponse struct {
-	AccessToken string `json:"access_token"`
-	Error       string `json:"error"`
-}
-
 // Various auxiliary functions used for client-server security handshakes
 type NamespaceConfig struct {
 	JwksUri string `json:"jwks_uri"`
@@ -102,6 +98,7 @@ type registrationData struct {
 
 	Pubkey           json.RawMessage `json:"pubkey"`
 	Prefix           string          `json:"prefix"`
+	ServerID         string          `json:"server_id"` // For server registrations, the server should provide its own ID; For namespace registrations, this is empty
 	SiteName         string          `json:"site_name"`
 	AccessToken      string          `json:"access_token"`
 	Identity         string          `json:"identity"`
@@ -116,6 +113,10 @@ type badRequestError struct {
 	Message string
 }
 
+type duplicateServerIdError struct {
+	Message string
+}
+
 func (e permissionDeniedError) Error() string {
 	return e.Message
 }
@@ -124,13 +125,18 @@ func (e badRequestError) Error() string {
 	return e.Message
 }
 
+func (e *duplicateServerIdError) Error() string {
+	return e.Message
+}
+
+// Check whether any key in the input JWK matches any key already registered to an input namespace prefix
 func matchKeys(incomingKey jwk.Key, registeredNamespaces []string) (bool, error) {
 	// If this is the case, we want to make sure that at least one of the superspaces has the
 	// same registration key as the incoming. This guarantees the owner of the superspace is
 	// permitting the action (assuming their keys haven't been stolen!)
 	foundMatch := false
 	for _, ns := range registeredNamespaces {
-		keyset, _, err := getNamespaceJwksByPrefix(ns)
+		keyset, _, err := getRegistrationJwksByPrefix(ns)
 		if err != nil {
 			return false, errors.Wrapf(err, "Cannot get keyset for %s from the database", ns)
 		}
@@ -141,70 +147,100 @@ func matchKeys(incomingKey jwk.Key, registeredNamespaces []string) (bool, error)
 		for it := (keyset).Keys(context.Background()); it.Next(context.Background()); {
 			pair := it.Pair()
 			registeredKey := pair.Value.(jwk.Key)
-			registeredKeyBuf, err := json.Marshal(registeredKey)
-			if err != nil {
-				return false, errors.Wrapf(err, "failed to marshal a key registered to %s into JSON", ns)
-			}
-			incomingKeyBuf, err := json.Marshal(incomingKey)
-			if err != nil {
-				return false, errors.Wrap(err, "failed to marshal the incoming key into JSON")
-			}
 
-			if string(registeredKeyBuf) == string(incomingKeyBuf) {
+			log.Debugf("Matching key for namespace %s: Registry DB key: %s, Incoming request key: %s", ns, registeredKey.KeyID(), incomingKey.KeyID())
+			// Use jwk.Equal for reliable key comparison
+			if jwk.Equal(registeredKey, incomingKey) {
 				foundMatch = true
 				break
 			}
+		}
+		if foundMatch {
+			break
 		}
 	}
 
 	return foundMatch, nil
 }
 
-func generateNonce() (string, error) {
-	nonce := make([]byte, 32)
-	_, err := rand.Read(nonce)
-	if err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(nonce), nil
-}
-
 func loadServerKeys() (*ecdsa.PrivateKey, error) {
 	// Note: go 1.21 introduces `OnceValues` which automates this procedure.
 	// TODO: Reimplement the function once we switch to a minimum of 1.21
 	serverCredsLoad.Do(func() {
-		issuerFileName := param.IssuerKey.GetString()
-		var privateKey crypto.PrivateKey
-		privateKey, serverCredsErr = config.LoadPrivateKey(issuerFileName, false)
-
-		switch key := privateKey.(type) {
-		case *ecdsa.PrivateKey:
-			serverCredsPrivKey = key
-		default:
-			serverCredsErr = errors.Errorf("unsupported key type for server issuer key: %T", key)
+		var privateKey jwk.Key
+		privateKey, serverCredsErr = config.GetIssuerPrivateJWK()
+		if serverCredsErr != nil {
+			return
 		}
+
+		// Extract the underlying ECDSA private key
+		var rawKey interface{}
+		if err := privateKey.Raw(&rawKey); err != nil {
+			serverCredsErr = errors.Errorf("failed to extract raw key: %v", err)
+			return
+		}
+
+		ecdsaKey, ok := rawKey.(*ecdsa.PrivateKey)
+		if !ok {
+			serverCredsErr = errors.Errorf("unsupported key type for server issuer key: %T", rawKey)
+			return
+		}
+
+		serverCredsPrivKey = ecdsaKey
 	})
 
 	return serverCredsPrivKey, serverCredsErr
 }
 
-func signPayload(payload []byte, privateKey *ecdsa.PrivateKey) ([]byte, error) {
-	hash := sha256.Sum256(payload)
-	signature, err := privateKey.Sign(rand.Reader, hash[:], crypto.SHA256) // Use crypto.SHA256 instead of the hash[:]
-	if err != nil {
-		return nil, err
+// When a request wants to register a new service (Origin/Cache) on an existing server,
+// we need to verify they are allowed to do so by checking if the signature they present can be verified by the existing server's keyset
+func verifyServerOwnership(existingServer *server_structs.ServerRegistration, data *registrationData) (bool, error) {
+	if existingServer == nil || len(existingServer.Registration) == 0 {
+		return false, errors.New("no existing registrations to verify against")
 	}
-	return signature, nil
-}
 
-func verifySignature(payload []byte, signature []byte, publicKey *ecdsa.PublicKey) bool {
-	hash := sha256.Sum256(payload)
-	return ecdsa.VerifyASN1(publicKey, hash[:], signature)
+	// Parse existing server's public key
+	// When one server has multiple services, they all share the same public key(s), so we just need to check the first registration
+	existingKeySet, err := jwk.ParseString(existingServer.Registration[0].Pubkey)
+	if err != nil {
+		return false, err
+	}
+
+	// If the signature in the request could be verified by any of the keys in the existing server's keyset,
+	// then we consider whoever send this request is the owner of the existing server
+	clientPayload := []byte(data.ClientNonce + data.ServerNonce)
+	clientSignature, err := hex.DecodeString(data.ClientSignature)
+	if err != nil {
+		return false, err
+	}
+
+	// Iterate through all keys in the server's keyset recorded in Registry to find one that can verify the client signature
+	for i := 0; i < existingKeySet.Len(); i++ {
+		key, exists := existingKeySet.Key(i)
+		if !exists {
+			continue
+		}
+		var rawkey interface{}
+		if err := key.Raw(&rawkey); err != nil {
+			return false, err
+		}
+		ecdsaKey, ok := rawkey.(*ecdsa.PublicKey)
+		if !ok {
+			continue
+		}
+
+		verified := utils.VerifySignature(clientPayload, clientSignature, ecdsaKey)
+
+		if verified {
+			return true, nil // Stop iteration
+		}
+	}
+	return false, nil
 }
 
 // Generate server nonce for key-sign challenge
 func keySignChallengeInit(data *registrationData) (map[string]interface{}, error) {
-	serverNonce, err := generateNonce()
+	serverNonce, err := utils.GenerateNonce()
 	if err != nil {
 		return nil, errors.Wrap(err, "Failed to generate nonce for key-sign challenge")
 	}
@@ -216,7 +252,7 @@ func keySignChallengeInit(data *registrationData) (map[string]interface{}, error
 		return nil, errors.Wrap(err, "Server is unable to generate a key sign challenge: Failed to load the server's private key")
 	}
 
-	serverSignature, err := signPayload(serverPayload, privateKey)
+	serverSignature, err := utils.SignPayload(serverPayload, privateKey)
 	if err != nil {
 		return nil, errors.Wrap(err, "Failed to sign payload for key-sign challenge")
 	}
@@ -254,7 +290,7 @@ func keySignChallengeCommit(ctx *gin.Context, data *registrationData) (bool, map
 	if err != nil {
 		return false, nil, errors.Wrap(err, "Failed to decode the client's signature")
 	}
-	clientVerified := verifySignature(clientPayload, clientSignature, (rawkey).(*ecdsa.PublicKey))
+	clientVerified := utils.VerifySignature(clientPayload, clientSignature, (rawkey).(*ecdsa.PublicKey))
 	serverPayload, err := hex.DecodeString(data.ServerPayload)
 	if err != nil {
 		return false, nil, errors.Wrap(err, "Failed to decode the server's payload")
@@ -270,129 +306,169 @@ func keySignChallengeCommit(ctx *gin.Context, data *registrationData) (bool, map
 		return false, nil, errors.Wrap(err, "Failed to decode the server's private key")
 	}
 	serverPubkey := serverPrivateKey.PublicKey
-	serverVerified := verifySignature(serverPayload, serverSignature, &serverPubkey)
+	serverVerified := utils.VerifySignature(serverPayload, serverSignature, &serverPubkey)
 
-	if clientVerified && serverVerified {
-		log.Debug("Registering namespace ", data.Prefix)
-
-		// Check if prefix exists before doing anything else
-		exists, err := namespaceExistsByPrefix(data.Prefix)
-		if err != nil {
-			log.Errorf("Failed to check if namespace already exists: %v", err)
-			return false, nil, errors.Wrap(err, "Server encountered an error checking if namespace already exists")
-		}
-		if exists {
-			returnMsg := map[string]interface{}{
-				"message": fmt.Sprintf("The prefix %s is already registered -- nothing else to do!", data.Prefix),
-			}
-			log.Infof("Skipping registration of prefix %s because it's already registered.", data.Prefix)
-			return false, returnMsg, nil
-		}
-
-		reqPrefix, err := validatePrefix(data.Prefix)
-		if err != nil {
-			err = errors.Wrapf(err, "Requested namespace %s failed validation", data.Prefix)
-			log.Errorln(err)
-			return false, nil, badRequestError{Message: err.Error()}
-		}
-		data.Prefix = reqPrefix
-
-		inTopo, topoNss, valErr, sysErr := validateKeyChaining(reqPrefix, key)
-		if valErr != nil {
-			log.Errorln(err)
-			return false, nil, permissionDeniedError{Message: valErr.Error()}
-		}
-		if sysErr != nil {
-			log.Errorln(err)
-			return false, nil, sysErr
-		}
-
-		var ns server_structs.Namespace
-		ns.Prefix = data.Prefix
-
-		pubkeyData, err := json.Marshal(data.Pubkey)
-		if err != nil {
-			return false, nil, errors.Wrapf(err, "Failed to convert public key from json to string format for the prefix %s", ns.Prefix)
-		}
-		ns.Pubkey = string(pubkeyData)
-		ns.Identity = data.Identity
-		ns.AdminMetadata.SiteName = data.SiteName
-
-		if data.Identity != "" {
-			idMap := map[string]interface{}{}
-			err := json.Unmarshal([]byte(data.Identity), &idMap)
-			if err != nil {
-				log.Errorln("Failed to decode non-empty Identity field:", err)
-				return false, nil, err
-			}
-			sub, ok := idMap["sub"]
-			if ok {
-				val, ok := sub.(string)
-				if ok {
-					ns.AdminMetadata.UserID = val
-				}
-			}
-			if inTopo {
-				topoNssStr := GetTopoPrefixString(topoNss)
-				ns.AdminMetadata.Description = fmt.Sprintf("[ Attention: A superspace or subspace of this prefix exists in OSDF topology: %s ] ", topoNssStr)
-			}
-			userName, ok := idMap["name"]
-			if ok {
-				val, ok := userName.(string)
-				if ok {
-					ns.AdminMetadata.Description += "User name: " + val + " "
-				}
-			}
-			email, ok := idMap["email"]
-			if ok {
-				val, ok := email.(string)
-				if ok {
-					ns.AdminMetadata.Description += "User email: " + val + " This is a namespace registration from Pelican CLI with OIDC authentication. Certain fields may not be populated"
-				}
-			}
-		} else {
-			// This is either a registration from CLI without --with-identity flag or
-			// an automated registration from origin or cache
-			ns.AdminMetadata.Description = "This is a namespace registration from Pelican CLI or an automated registration. Certain fields may not be populated"
-
-			// If the namespace is in the topology, we require identity information to register a Pelican namespace
-			// for verification purpose
-			if inTopo {
-				return false,
-					nil,
-					permissionDeniedError{Message: fmt.Sprintf("A superspace or subspace of this namespace %s already exists in the OSDF topology: %s. "+
-						"To register a Pelican equivalence, you need to present your identity. "+
-						"If you are registering through Pelican CLI, try again with the flag '--with-identity' enabled. "+
-						"If this is an auto-registration from a Pelican origin or cache server, "+
-						"register your namespace or server through the Pelican registry website at %s instead.",
-						ns.Prefix,
-						GetTopoPrefixString(topoNss),
-						registryUrl)}
-			}
-		}
-
-		// Overwrite status to Pending to filter malicious request
-		ns.AdminMetadata.Status = server_structs.RegPending
-
-		err = AddNamespace(&ns)
-		if err != nil {
-			return false, nil, errors.Wrapf(err, "Failed to add the prefix %q to the database", ns.Prefix)
-		} else {
-			msg := fmt.Sprintf("Prefix %s successfully registered", ns.Prefix)
-			if inTopo {
-				msg = fmt.Sprintf("Prefix %s successfully registered. Note that there is an existing superspace or subspace of the namespace in the OSDF topology: %s. The registry admin will review your request and approve your namespace if this is expected.", ns.Prefix, GetTopoPrefixString(topoNss))
-			}
-			return true, map[string]interface{}{
-				"message": msg,
-			}, nil
-		}
-	} else {
+	if !(clientVerified && serverVerified) {
 		return false, nil, errors.Errorf("Unable to verify the client's public key, or an encountered an error with its own: "+
 			"server verified:%t, client verified:%t", serverVerified, clientVerified)
 	}
+
+	// Ensure the user input prefix doesn't contain any invalid characters.
+	// Also remove the trailing slash if it exists.
+	reqPrefix, err := validatePrefix(data.Prefix)
+	if err != nil {
+		err = errors.Wrapf(err, "requested namespace %s failed validation", data.Prefix)
+		log.Errorln(err)
+		return false, nil, badRequestError{Message: err.Error()}
+	}
+	data.Prefix = reqPrefix
+
+	log.Debug("Registering namespace ", data.Prefix)
+
+	// Check if prefix exists before doing anything else
+	exists, err := registrationExistsByPrefix(data.Prefix)
+	if err != nil {
+		log.Errorf("Failed to check if namespace already exists: %v", err)
+		return false, nil, errors.Wrap(err, "Server encountered an error checking if namespace already exists")
+	}
+	if exists {
+		returnMsg := map[string]interface{}{
+			"message": fmt.Sprintf("The prefix %s is already registered -- nothing else to do!", data.Prefix),
+		}
+		log.Infof("Skipping registration of prefix %s because it's already registered.", data.Prefix)
+		return false, returnMsg, nil
+	}
+
+	// For a server registration attempt, check if the site name is duplicated
+	isOrigin := strings.HasPrefix(data.Prefix, server_structs.OriginPrefix.String())
+	isCache := strings.HasPrefix(data.Prefix, server_structs.CachePrefix.String())
+	if isOrigin || isCache {
+		existingServer, err := getServerByName(strings.TrimSpace(data.SiteName))
+		if err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, nil, errors.Wrapf(err, "failed to check for existing server %q", data.SiteName)
+			}
+			// Record not found, continue with registration
+		} else if existingServer != nil && existingServer.ID != "" {
+			// Server exists, verify ownership
+			// Verify the request sender has the ownership of the server name it claims
+			verified, err := verifyServerOwnership(existingServer, data)
+			if err != nil {
+				return false, nil, errors.Wrapf(err, "failed to verify server ownership for %s", data.SiteName)
+			}
+			if !verified {
+				return false, nil, permissionDeniedError{Message: fmt.Sprintf("unable to verify you own the registered server %q", data.SiteName)}
+			}
+		}
+	}
+
+	inTopo, topoNss, valErr, sysErr := validateKeyChaining(data.Prefix, key)
+	if valErr != nil {
+		log.Errorln(err)
+		return false, nil, permissionDeniedError{Message: valErr.Error()}
+	}
+	if sysErr != nil {
+		log.Errorln(err)
+		return false, nil, sysErr
+	}
+
+	var ns server_structs.Registration
+	ns.Prefix = data.Prefix
+
+	pubkeyData, err := json.Marshal(data.Pubkey)
+	if err != nil {
+		return false, nil, errors.Wrapf(err, "Failed to convert public key from json to string format for the prefix %s", ns.Prefix)
+	}
+	ns.Pubkey = string(pubkeyData)
+	ns.Identity = data.Identity
+	ns.AdminMetadata.SiteName = data.SiteName
+
+	if data.Identity != "" {
+		idMap := map[string]interface{}{}
+		err := json.Unmarshal([]byte(data.Identity), &idMap)
+		if err != nil {
+			log.Errorln("Failed to decode non-empty Identity field:", err)
+			return false, nil, err
+		}
+		// The owner column holds Pelican user IDs only, not the raw OIDC
+		// subject; map the presented identity onto the matching Pelican
+		// account when one exists, and otherwise leave the registration
+		// unowned so the regular claim flow applies.
+		sub, _ := idMap["sub"].(string)
+		iss, _ := idMap["iss"].(string)
+		ns.AdminMetadata.UserID = ownerIdFromOidcIdentity(sub, iss)
+		if inTopo {
+			topoNssStr := GetTopoPrefixString(topoNss)
+			ns.AdminMetadata.Description = fmt.Sprintf("[ Attention: A superspace or subspace of this prefix exists in OSDF topology: %s ] ", topoNssStr)
+		}
+		userName, ok := idMap["name"]
+		if ok {
+			val, ok := userName.(string)
+			if ok {
+				ns.AdminMetadata.Description += "User name: " + val + " "
+			}
+		}
+		email, ok := idMap["email"]
+		if ok {
+			val, ok := email.(string)
+			if ok {
+				ns.AdminMetadata.Description += "User email: " + val + " This is a namespace registration from Pelican CLI with OIDC authentication. Certain fields may not be populated"
+			}
+		}
+	} else {
+		// This is either a registration from CLI without --with-identity flag or
+		// an automated registration from origin or cache
+		ns.AdminMetadata.Description = "This is a namespace registration from Pelican CLI or an automated registration. Certain fields may not be populated"
+
+		// If the namespace is in the topology, we require identity information to register a Pelican namespace
+		// for verification purpose
+		if inTopo {
+			return false,
+				nil,
+				permissionDeniedError{Message: fmt.Sprintf("A superspace or subspace of this namespace %s already exists in the OSDF topology: %s. "+
+					"To register a Pelican equivalence, you need to present your identity. "+
+					"If you are registering through Pelican CLI, try again with the flag '--with-identity' enabled. "+
+					"If this is an auto-registration from a Pelican origin or cache server, "+
+					"register your namespace or server through the Pelican registry website at %s instead.",
+					ns.Prefix,
+					GetTopoPrefixString(topoNss),
+					registryUrl)}
+		}
+	}
+
+	// Registrations coming through the automated flow/CLI carry only the basic info;
+	// the additional fields (institution, etc.) hasn't been filled in yet, so they
+	// start as Incomplete. Submitting the web form promotes them to Pending.
+	ns.AdminMetadata.Status = server_structs.RegIncomplete
+
+	if server_structs.IsServerPrefix(data.Prefix) {
+		if ns.CustomFields == nil {
+			ns.CustomFields = make(map[string]interface{})
+		}
+		ns.CustomFields["server_id"] = data.ServerID // Pass the server ID to the CustomFields map, to fit in the registration workflow
+	}
+
+	err = AddRegistration(&ns)
+	if err != nil {
+		// Check if it's a server ID conflict error
+		var conflictErr *duplicateServerIdError
+		if errors.As(err, &conflictErr) {
+			return false, nil, &duplicateServerIdError{Message: conflictErr.Message}
+		}
+		return false, nil, errors.Wrapf(err, "Failed to add the prefix %q to the database", ns.Prefix)
+	} else {
+		msg := fmt.Sprintf("Prefix %s successfully registered", ns.Prefix)
+		if inTopo {
+			msg = fmt.Sprintf("Prefix %s successfully registered. Note that there is an existing superspace or subspace of the namespace in the OSDF topology: %s. The registry admin will review your request and approve your namespace if this is expected.", ns.Prefix, GetTopoPrefixString(topoNss))
+		}
+		return true, map[string]interface{}{
+			"message": msg,
+		}, nil
+	}
+
 }
 
-// Handle the namespace registration with nonce generation and verifcation, regardless of
+// Handle the namespace registration with nonce generation and verification, regardless of
 // using OIDC Authorization or not
 func keySignChallenge(ctx *gin.Context, data *registrationData) (bool, map[string]interface{}, error) {
 	if data.ClientNonce != "" && data.ClientPayload != "" && data.ClientSignature != "" &&
@@ -640,7 +716,7 @@ func cliRegisterNamespace(ctx *gin.Context) {
 			return
 		}
 
-		var tokenResponse TokenResponse
+		var tokenResponse server_structs.TokenResponse
 		err = json.Unmarshal(body, &tokenResponse)
 		if err != nil {
 			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -692,7 +768,7 @@ func deleteNamespaceHandler(ctx *gin.Context) {
 	}
 
 	// Check if prefix exists before trying to delete it
-	exists, err := namespaceExistsByPrefix(prefix)
+	exists, err := registrationExistsByPrefix(prefix)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -716,7 +792,7 @@ func deleteNamespaceHandler(ctx *gin.Context) {
 	delTokenStr := strings.TrimPrefix(authHeader, "Bearer ")
 
 	// Have the token, now we need to load the JWKS for the prefix
-	originJwks, _, err := getNamespaceJwksByPrefix(prefix)
+	originJwks, _, err := getRegistrationJwksByPrefix(prefix)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -725,28 +801,18 @@ func deleteNamespaceHandler(ctx *gin.Context) {
 		return
 	}
 
-	// Use the JWKS to verify the token -- verification means signature integrity
-	parsed, err := jwt.Parse([]byte(delTokenStr), jwt.WithKeySet(originJwks))
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "server could not verify/parse the provided deletion token"})
-		log.Errorf("Failed to parse the token: %v", err)
-		return
-	}
-
+	// Use the JWKS to verify the token's signature, timestamps, and scope.
 	scopeValidator := token_scopes.CreateScopeValidator([]token_scopes.TokenScope{token_scopes.Pelican_NamespaceDelete}, true)
-
-	if err = jwt.Validate(parsed, jwt.WithValidator(scopeValidator)); err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+	if _, err = token.VerifyWithKeyset(delTokenStr, originJwks, jwt.WithValidator(scopeValidator)); err != nil {
+		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
-			Msg:    "server could not validate the provided deletion token"})
-		log.Errorf("Failed to validate the token: %v", err)
+			Msg:    "server could not verify the provided deletion token"})
+		log.Errorf("Failed to verify deletion token for prefix %q: %v", prefix, err)
 		return
 	}
 
 	// If we get to this point in the code, we've passed all the security checks and we're ready to delete
-	err = deleteNamespaceByPrefix(prefix)
+	err = deleteRegistrationByPrefix(prefix)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -780,7 +846,7 @@ func cliListNamespaces(c *gin.Context) {
 */
 
 func getAllNamespacesHandler(ctx *gin.Context) {
-	nss, err := getAllNamespaces()
+	nss, err := getAllRegistrations()
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -807,7 +873,7 @@ func wildcardHandler(ctx *gin.Context) {
 	// while HTTP path is always slash (/)
 	if strings.HasSuffix(path, "/.well-known/issuer.jwks") {
 		prefix := strings.TrimSuffix(path, "/.well-known/issuer.jwks")
-		found, err := namespaceExistsByPrefix(prefix)
+		found, err := registrationExistsByPrefix(prefix)
 		if err != nil {
 			log.Error("Error checking if prefix ", prefix, " exists: ", err)
 			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -822,7 +888,7 @@ func wildcardHandler(ctx *gin.Context) {
 			return
 		}
 
-		jwks, adminMetadata, err := getNamespaceJwksByPrefix(prefix)
+		jwks, adminMetadata, err := getRegistrationJwksByPrefix(prefix)
 		if err != nil {
 			log.Errorf("Failed to load jwks for prefix %s: %v", prefix, err)
 			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -856,12 +922,26 @@ func wildcardHandler(ctx *gin.Context) {
 				}
 			}
 		}
-		ctx.JSON(http.StatusOK, jwks)
+		// Registry-stored keys should already be public, but sanitize
+		// best-effort so a single malformed stored key is skipped rather
+		// than turning this federation-critical endpoint into a 500. Serve
+		// inline: the consumers here are machines, not browsers. If every
+		// stored key is unpublishable, fail loudly rather than serve an empty
+		// JWKS that would silently break token verification.
+		pub, err := publicJWKSForServing(jwks)
+		if err != nil {
+			log.Errorf("Refusing to serve JWKS for prefix %s: %v", prefix, err)
+			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    "server has no publishable keys for this namespace"})
+			return
+		}
+		server_utils.WriteJWKS(ctx, pub)
 		return
 	} else if strings.HasSuffix(path, "/.well-known/openid-configuration") {
 		// Check that the namespace exists before constructing config JSON
 		prefix := strings.TrimSuffix(path, "/.well-known/openid-configuration")
-		exists, err := namespaceExistsByPrefix(prefix)
+		exists, err := registrationExistsByPrefix(prefix)
 		if err != nil {
 			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -873,6 +953,7 @@ func wildcardHandler(ctx *gin.Context) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
 				Msg:    fmt.Sprintf("The requested prefix %s does not exist in the registry's database", prefix)})
+			return
 		}
 		// Construct the openid-configuration JSON and return to the requester
 		// For a given namespace "foo", the jwks should be located at <registry url>/api/v1.0/registry/foo/.well-known/issuer.jwks
@@ -895,6 +976,15 @@ func wildcardHandler(ctx *gin.Context) {
 
 		ctx.JSON(http.StatusOK, nsCfg)
 		return
+	} else if strings.HasSuffix(path, "/caches/allowedPrefixes") {
+		getAllowedPrefixesForCachesHandler(ctx)
+		return
+	} else if strings.HasPrefix(path, "/server/") {
+		// Extract the prefix after "/server"
+		prefix := strings.TrimPrefix(path, "/server")
+		ctx.Set("prefix", prefix)
+		getServerByPrefixHandler(ctx)
+		return
 	} else {
 		// Default to get the namespace by its prefix
 		getNamespaceHandler(ctx)
@@ -905,7 +995,7 @@ func wildcardHandler(ctx *gin.Context) {
 func getNamespaceHandler(ctx *gin.Context) {
 	param := ctx.Param("wildcard")
 	prefix := path.Clean(param)
-	exists, err := namespaceExistsByPrefix(prefix)
+	exists, err := registrationExistsByPrefix(prefix)
 	if err != nil {
 		log.Error("Error checking if prefix ", prefix, " exists: ", err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -919,7 +1009,7 @@ func getNamespaceHandler(ctx *gin.Context) {
 			Msg:    fmt.Sprintf("namespace prefix '%s', was not found", prefix)})
 		return
 	}
-	ns, err := getNamespaceByPrefix(prefix)
+	ns, err := getRegistrationByPrefix(prefix)
 	if err != nil {
 		log.Errorf("Failed to load namespace for prefix %s: %v", prefix, err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -974,7 +1064,7 @@ func checkNamespaceExistsHandler(ctx *gin.Context) {
 		return
 	}
 
-	found, err := namespaceExistsByPrefix(req.Prefix)
+	found, err := registrationExistsByPrefix(req.Prefix)
 	if err != nil {
 		log.Debugln("Failed to check if namespace exists by prefix", err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -990,9 +1080,9 @@ func checkNamespaceExistsHandler(ctx *gin.Context) {
 		return
 	}
 	// Just to check if the key matches. We don't care about approval status
-	jwksDb, _, err := getNamespaceJwksByPrefix(req.Prefix)
+	jwksDb, _, err := getRegistrationJwksByPrefix(req.Prefix)
 	if err != nil {
-		log.Errorf("Error in getNamespaceJwksByPrefix with prefix %s. %v", req.Prefix, err)
+		log.Errorf("Error in getRegistrationJwksByPrefix with prefix %s. %v", req.Prefix, err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    err.Error()})
@@ -1031,9 +1121,9 @@ func checkApprovalHandler(ctx *gin.Context) {
 			Msg:    "prefix is required"})
 		return
 	}
-	exists, err := namespaceExistsByPrefix(req.Prefix)
+	exists, err := registrationExistsByPrefix(req.Prefix)
 	if err != nil {
-		log.Errorf("Error in namespaceExistsByPrefix with prefix %s. %v", req.Prefix, err)
+		log.Errorf("Error in registrationExistsByPrefix with prefix %s. %v", req.Prefix, err)
 		ctx.JSON(http.StatusInternalServerError,
 			server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -1052,9 +1142,9 @@ func checkApprovalHandler(ctx *gin.Context) {
 		return
 	}
 
-	ns, err := getNamespaceByPrefix(req.Prefix)
+	ns, err := getRegistrationByPrefix(req.Prefix)
 	if err != nil || ns == nil {
-		log.Errorf("Error in getNamespaceByPrefix with prefix %s. %v", req.Prefix, err)
+		log.Errorf("Error in getRegistrationByPrefix with prefix %s. %v", req.Prefix, err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Error getting namespace %s: %s", req.Prefix, err.Error())})
@@ -1103,7 +1193,7 @@ func checkStatusHandler(ctx *gin.Context) {
 	}
 	for _, prefix := range nssReq.Prefixes {
 		complete := server_structs.NamespaceCompletenessResult{}
-		exists, err := namespaceExistsByPrefix(prefix)
+		exists, err := registrationExistsByPrefix(prefix)
 		if err != nil {
 			complete.Msg = fmt.Sprintf("Failed to check if %s exists: %v", prefix, err)
 			results[prefix] = complete
@@ -1114,7 +1204,7 @@ func checkStatusHandler(ctx *gin.Context) {
 			results[prefix] = complete
 			continue
 		}
-		ns, err := getNamespaceByPrefix(prefix)
+		ns, err := getRegistrationByPrefix(prefix)
 		if err != nil {
 			complete.Msg = fmt.Sprintf("Failed to retrieve namespace %s: %v", prefix, err)
 			results[prefix] = complete
@@ -1128,7 +1218,11 @@ func checkStatusHandler(ctx *gin.Context) {
 				Msg:    "Server error when getting federation information: " + err.Error(),
 			})
 		}
-		if server_structs.IsCacheNS(prefix) {
+		if ns.AdminMetadata.UserID == "" {
+			// Unowned registrations go through the claim page first, which
+			// binds the registration to the logged-in user before editing.
+			complete.EditUrl = fmt.Sprintf("%s/view/registry/claim/?id=%d", fed.RegistryEndpoint, ns.ID)
+		} else if server_structs.IsCacheNS(prefix) {
 			complete.EditUrl = fmt.Sprintf("%s/view/registry/cache/edit/?id=%d", fed.RegistryEndpoint, ns.ID)
 		} else if server_structs.IsOriginNS(prefix) {
 			complete.EditUrl = fmt.Sprintf("%s/view/registry/origin/edit/?id=%d", fed.RegistryEndpoint, ns.ID)
@@ -1154,6 +1248,68 @@ func checkStatusHandler(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, server_structs.CheckNamespaceCompleteRes{Results: results})
 }
 
+// getAllowedPrefixesForCachesHandler is the handler function for the
+// /caches/allowedPrefixes endpoint.
+func getAllowedPrefixesForCachesHandler(ctx *gin.Context) {
+	allowedPrefixesForCachesData, err := getAllowedPrefixesForCaches()
+
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    fmt.Sprintf("Error fetching allowed prefixes for caches data: %s", err.Error()),
+		})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, allowedPrefixesForCachesData)
+}
+
+// getServerByPrefixHandler returns server details for a given namespace prefix
+func getServerByPrefixHandler(ctx *gin.Context) {
+	// Get prefix from context (set by wildcardHandler)
+	prefixVal, exists := ctx.Get("prefix")
+	if !exists {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Invalid prefix. Prefix cannot be empty",
+		})
+		return
+	}
+	prefix, ok := prefixVal.(string)
+	if !ok || prefix == "" {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Invalid prefix. Prefix cannot be empty",
+		})
+		return
+	}
+
+	server, err := getServerByPrefix(prefix)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    fmt.Sprintf("Failed to get server by prefix: %s", err.Error()),
+		})
+		return
+	}
+
+	// Check if server was found (empty ID indicates not found)
+	if server.ID == "" {
+		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Server not found for the given prefix",
+		})
+		return
+	}
+
+	// Refresh servers.last_seen so the cleanup goroutine knows this server is still active.
+	if err := updateServerLastSeen(server.ID); err != nil {
+		log.Warningf("Failed to update last_seen for server %q (prefix %q): %v", server.ID, prefix, err)
+	}
+
+	ctx.JSON(http.StatusOK, server)
+}
+
 func RegisterRegistryAPI(router *gin.RouterGroup) {
 	registryAPI := router.Group("/api/v1.0/registry")
 
@@ -1168,6 +1324,7 @@ func RegisterRegistryAPI(router *gin.RouterGroup) {
 		registryAPI.GET("/*wildcard", wildcardHandler)
 		registryAPI.POST("/checkNamespaceExists", checkNamespaceExistsHandler)
 		registryAPI.POST("/checkNamespaceStatus", checkApprovalHandler)
+		registryAPI.POST("/updateNamespacesPubKey", updateNamespacesPubKey)
 
 		registryAPI.DELETE("/*wildcard", deleteNamespaceHandler)
 	}

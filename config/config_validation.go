@@ -1,6 +1,6 @@
 /***************************************************************
 *
-* Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+* Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
 *
 * Licensed under the Apache License, Version 2.0 (the "License"); you
 * may not use this file except in compliance with the License.  You may
@@ -46,8 +46,9 @@ func findFieldByTag(t reflect.Type, tagKey, tagValue string) (reflect.StructFiel
 func validateConfigKeys() []string {
 	possibleCfg := param.Config{}
 	unknownKeys := []string{}
-	// Get all currently-configured keys from Viper. This is a collection of default
-	// configurations (both set internally and in defaults.yaml) and user-provided config.
+	// Get all currently-configured keys from Viper. This is a collection of
+	// default configurations (set internally from the generated parameter
+	// defaults) and user-provided config.
 	keys := viper.AllKeys()
 
 	// Unfortunately viper.AllKeys() won't grab things that would otherwise be discovered as
@@ -55,8 +56,7 @@ func validateConfigKeys() []string {
 	envs := os.Environ()
 	for _, env := range envs {
 		parts := strings.SplitN(env, "=", 2)
-		// Until we fully deprecate OSDF and STASH prefixes, we'll check for them here
-		if strings.HasPrefix(parts[0], "PELICAN_") || strings.HasPrefix(parts[0], "OSDF_") || strings.HasPrefix(parts[0], "STASH_") {
+		if strings.HasPrefix(parts[0], "PELICAN_") {
 			// Strip off the prefix, convert to lower and replace _ with .
 			key := strings.SplitN(parts[0], "_", 2)[1]
 			key = strings.ToLower(key)
@@ -67,7 +67,7 @@ func validateConfigKeys() []string {
 
 	// Convert the config struct to a map
 	configValue := reflect.ValueOf(possibleCfg)
-	if configValue.Kind() == reflect.Ptr {
+	if configValue.Kind() == reflect.Pointer {
 		configValue = configValue.Elem()
 	}
 	configType := configValue.Type()

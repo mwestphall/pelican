@@ -18,7 +18,9 @@
 
 package client
 
-import "fmt"
+import (
+	"fmt"
+)
 
 // Convert b bytes to a human-friendly string with SI units
 //

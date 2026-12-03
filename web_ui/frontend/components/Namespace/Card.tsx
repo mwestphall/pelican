@@ -1,24 +1,46 @@
-import { Alert, Alert as AlertType, RegistryNamespace } from '@/index';
+'use client';
+
+import { RegistryNamespace, User } from '@/index';
 import React, { useContext, useRef, useState } from 'react';
 import {
   Avatar,
   Box,
+  Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
   IconButton,
   Paper,
+  TextField,
   Tooltip,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
-import { Delete, Download, Edit, Person } from '@mui/icons-material';
+import {
+  CalendarMonth,
+  Delete,
+  Download,
+  Edit,
+  Person,
+  SwapHoriz,
+} from '@mui/icons-material';
 import Link from 'next/link';
+import ConfirmButton from '@chtc/web-components/ConfirmButton';
 
 import InformationDropdown from './InformationDropdown';
-import { NamespaceIcon } from '@/components/Namespace/index';
-import { User } from '@/index';
-import { deleteNamespace } from '@/helpers/api';
+import NamespaceTitle from '@/components/Namespace/NamespaceTitle';
+import { userOwnsNamespace } from '@/components/Namespace/index';
+import {
+  createRegistrationOwnershipInvite,
+  deleteNamespace,
+  NAMESPACE_KEY,
+} from '@/helpers/api';
 import { useSWRConfig } from 'swr';
 import { AlertDispatchContext } from '@/components/AlertProvider';
-import CodeBlock from '@/components/CodeBlock';
 import { alertOnError } from '@/helpers/util';
+import { Theme } from '@mui/system';
 
 export interface CardProps {
   namespace: RegistryNamespace;
@@ -27,10 +49,32 @@ export interface CardProps {
 }
 
 export const Card = ({ namespace, authenticated, onUpdate }: CardProps) => {
+  const size = useMediaQuery((theme: Theme) => theme.breakpoints.down('md'))
+    ? 'small'
+    : 'medium';
+
   const dispatch = useContext(AlertDispatchContext);
-  const ref = useRef<HTMLDivElement>(null);
   const [transition, setTransition] = useState<boolean>(false);
+  const [transferDialogOpen, setTransferDialogOpen] = useState<boolean>(false);
+  const [transferLink, setTransferLink] = useState<string | undefined>(
+    undefined
+  );
   const { mutate } = useSWRConfig();
+
+  const mintTransferInvite = async () => {
+    const response = await alertOnError(
+      async () => await createRegistrationOwnershipInvite(namespace.id),
+      "Couldn't create ownership transfer invite",
+      dispatch
+    );
+    if (response) {
+      const created = await response.json();
+      setTransferLink(
+        `${window.location.origin}/view/invite/redeem/?token=${encodeURIComponent(created.inviteToken)}`
+      );
+    }
+  };
+
   return (
     <>
       <Paper elevation={transition ? 2 : 0}>
@@ -50,29 +94,26 @@ export const Card = ({ namespace, authenticated, onUpdate }: CardProps) => {
           bgcolor={'secondary'}
           onClick={() => setTransition(!transition)}
         >
-          <Box my={'auto'} ml={1} display={'flex'} flexDirection={'row'}>
-            <NamespaceIcon serverType={namespace.type} />
-            <Typography sx={{ pt: '2px' }}>{namespace.prefix}</Typography>
-          </Box>
+          <NamespaceTitle namespace={namespace} />
           <Box display={'flex'} flexDirection={'row'}>
             <Box my={'auto'} display={'flex'}>
-              {authenticated !== undefined &&
-                authenticated.user == namespace.admin_metadata.user_id && (
-                  <Box sx={{ borderRight: 'solid 1px #ececec', mr: 1 }}>
-                    <Tooltip title={'Created By You'}>
-                      <Avatar
-                        sx={{
-                          height: '40px',
-                          width: '40px',
-                          my: 'auto',
-                          mr: 2,
-                        }}
-                      >
-                        <Person />
-                      </Avatar>
-                    </Tooltip>
-                  </Box>
-                )}
+              {userOwnsNamespace(authenticated, namespace) && (
+                <Box sx={{ borderRight: 'solid 1px #ececec', mr: 1 }}>
+                  <Tooltip title={'Created By You'}>
+                    <Avatar
+                      sx={{
+                        my: 'auto',
+                        mr: 2,
+                        ...(size === 'small'
+                          ? { width: 30, height: 30 }
+                          : { width: 40, height: 40 }),
+                      }}
+                    >
+                      <Person fontSize={size} />
+                    </Avatar>
+                  </Tooltip>
+                </Box>
+              )}
               <Tooltip title={'Download Public Key'}>
                 <a
                   href={`/api/v1.0/registry_ui/namespaces/${namespace.id}/pubkey`}
@@ -80,54 +121,138 @@ export const Card = ({ namespace, authenticated, onUpdate }: CardProps) => {
                   <IconButton
                     onClick={(e: React.MouseEvent) => e.stopPropagation()}
                     sx={{ mx: 1 }}
+                    size={size}
                   >
-                    <Download />
+                    <Download fontSize={size} />
                   </IconButton>
                 </a>
               </Tooltip>
-              {authenticated?.role == 'admin' && (
+              {(authenticated?.role == 'admin' ||
+                userOwnsNamespace(authenticated, namespace)) && (
                 <>
+                  <Tooltip title={'Transfer Ownership'}>
+                    <IconButton
+                      onClick={(e: React.MouseEvent) => {
+                        e.stopPropagation();
+                        setTransferDialogOpen(true);
+                      }}
+                      size={size}
+                    >
+                      <SwapHoriz fontSize={size} />
+                    </IconButton>
+                  </Tooltip>
+                  <Dialog
+                    open={transferDialogOpen}
+                    onClose={() => {
+                      setTransferDialogOpen(false);
+                      setTransferLink(undefined);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    fullWidth
+                  >
+                    <DialogTitle>Transfer Ownership</DialogTitle>
+                    <DialogContent>
+                      <DialogContentText>
+                        Generate a single-use invite link and send it to the new
+                        owner. Whoever redeems it (after logging in to their own
+                        account) becomes the owner of this registration. The
+                        link expires after 7 days.
+                      </DialogContentText>
+                      {transferLink && (
+                        <TextField
+                          fullWidth
+                          margin={'dense'}
+                          label={'Invite Link'}
+                          value={transferLink}
+                          onFocus={(e) => e.target.select()}
+                          slotProps={{ input: { readOnly: true } }}
+                          helperText={
+                            'Copy this link now; it is shown only once.'
+                          }
+                        />
+                      )}
+                    </DialogContent>
+                    <DialogActions>
+                      <Button
+                        onClick={() => {
+                          setTransferDialogOpen(false);
+                          setTransferLink(undefined);
+                        }}
+                      >
+                        Close
+                      </Button>
+                      {!transferLink && (
+                        <Button
+                          variant={'contained'}
+                          onClick={mintTransferInvite}
+                        >
+                          Generate Link
+                        </Button>
+                      )}
+                    </DialogActions>
+                  </Dialog>
                   <Tooltip title={'Edit Registration'}>
                     <Link
                       href={`/registry/${namespace.type}/edit/?id=${namespace.id}`}
                     >
                       <IconButton
                         onClick={(e: React.MouseEvent) => e.stopPropagation()}
+                        size={size}
                       >
-                        <Edit />
+                        <Edit fontSize={size} />
                       </IconButton>
                     </Link>
                   </Tooltip>
+                </>
+              )}
+              {authenticated?.role == 'admin' && (
+                <>
+                  {['origin', 'cache'].includes(namespace.type) && (
+                    <Tooltip title={'Register Downtime'}>
+                      <Link
+                        href={`/registry/downtime/?serverName=/${namespace.type}s/${namespace.prefix}`}
+                      >
+                        <IconButton
+                          onClick={(e: React.MouseEvent) => e.stopPropagation()}
+                          size={size}
+                        >
+                          <CalendarMonth fontSize={size} />
+                        </IconButton>
+                      </Link>
+                    </Tooltip>
+                  )}
                   <Tooltip title={'Delete Registration'}>
-                    <IconButton
+                    <ConfirmButton
                       sx={{ bgcolor: '#ff00001a', mx: 1 }}
+                      size={size}
                       color={'error'}
-                      onClick={async (e) => {
+                      onClick={(e) => e.stopPropagation()}
+                      confirmNode={'Delete'}
+                      onConfirm={async (e) => {
                         e.stopPropagation();
                         await alertOnError(
                           async () => await deleteNamespace(namespace.id),
                           'Could Not Delete Registration',
                           dispatch
                         );
-                        setTimeout(() => mutate('getExtendedNamespaces'), 600);
+                        await mutate(NAMESPACE_KEY);
                         if (onUpdate) {
                           onUpdate();
                         }
                       }}
                     >
-                      <Delete />
-                    </IconButton>
+                      <Delete fontSize={size} />
+                    </ConfirmButton>
                   </Tooltip>
                 </>
               )}
             </Box>
           </Box>
         </Box>
-        <Box ref={ref}>
+        <Box>
           <InformationDropdown
             adminMetadata={namespace.admin_metadata}
             transition={transition}
-            parentRef={ref}
           />
         </Box>
       </Paper>

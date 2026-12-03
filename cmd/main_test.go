@@ -1,6 +1,8 @@
+//go:build client || server
+
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -26,15 +28,23 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"time"
-
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/cmd/config_printer"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
+
+// TestMain handles test setup and cleanup
+func TestMain(m *testing.M) {
+	code := m.Run()
+	test_utils.RemoveTestBinaries()
+	os.Exit(code)
+}
 
 func TestHandleCLIVersionFlag(t *testing.T) {
 	// Save the current version to reset this variable
@@ -82,29 +92,29 @@ func TestHandleCLIVersionFlag(t *testing.T) {
 			rootCmd.Long,
 		},
 		{
-			"no-flag-on-subcommand",
-			[]string{"pelican", "origin"},
-			originCmd.Short,
-		},
-		{
 			"flag-on-root-command",
 			[]string{"pelican", "--version"},
-			mockVersionOutput,
-		},
-		{
-			"flag-on-subcommand",
-			[]string{"pelican", "origin", "--version"},
-			mockVersionOutput,
-		},
-		{
-			"flag-on-second-layer-subcommand",
-			[]string{"pelican", "origin", "get", "--version"},
 			mockVersionOutput,
 		},
 		{
 			"other-flag-on-root-command",
 			[]string{"pelican", "--help"},
 			rootCmd.Long,
+		},
+		{
+			"no-flag-on-subcommand",
+			[]string{"pelican", "config"},
+			config_printer.ConfigCmd.Short,
+		},
+		{
+			"flag-on-subcommand",
+			[]string{"pelican", "config", "--version"},
+			mockVersionOutput,
+		},
+		{
+			"flag-on-second-layer-subcommand",
+			[]string{"pelican", "config", "get", "--version"},
+			mockVersionOutput,
 		},
 	}
 
@@ -145,6 +155,11 @@ func TestHandleCLIVersionFlag(t *testing.T) {
 func TestHandleCLIExecutableAlias(t *testing.T) {
 	aliasTestMutex := sync.Mutex{} // Lock to ensure each t.Run goroutine have consistent access to binary
 
+	// Isolate the test from system config
+	configDir := t.TempDir()
+	os.Setenv("PELICAN_CONFIGDIR", configDir)
+	defer os.Unsetenv("PELICAN_CONFIGDIR")
+
 	// If we're in the process started by exec.Command, run the handleCLI function.
 	if os.Getenv("BE_CRASHER") == "1" {
 		err := handleCLI(os.Args[1:])
@@ -152,23 +167,6 @@ func TestHandleCLIExecutableAlias(t *testing.T) {
 			t.Fatalf("Function returns error")
 		}
 		return
-	} else {
-		// Compile the test binary.
-		if runningOS := runtime.GOOS; runningOS == "windows" {
-			cmd := exec.Command("go", "build", "-o", "pelican.exe", ".")
-			err := cmd.Run()
-			if err != nil {
-				t.Fatal(err, "Error copying the binary to pelican.exe")
-			}
-			defer os.Remove("pelican.exe") // Clean up the test binary when done.
-		} else {
-			cmd := exec.Command("go", "build", "-o", "pelican", ".")
-			err := cmd.Run()
-			if err != nil {
-				t.Fatal(err, "Error copying the binary to pelican")
-			}
-			defer os.Remove("pelican") // Clean up the test binary when done.
-		}
 	}
 
 	oldArgs := os.Args
@@ -229,18 +227,14 @@ func TestHandleCLIExecutableAlias(t *testing.T) {
 		aliasTestMutex.Lock()
 		defer aliasTestMutex.Unlock()
 
+		// Get the pelican binary
+		pelicanBinary := test_utils.GetPelicanBinary(t)
+
 		if _, err := os.Stat(arguments[0]); err != nil { // Binary not found, copy it
-			if runningOS := runtime.GOOS; runningOS == "windows" {
-				if err := exec.Command("cp", "pelican.exe", arguments[0]).Run(); err != nil {
-					t.Fatal(err, "Error copying the binary to "+arguments[0])
-				}
-				defer cleanupBinary(arguments[0])
-			} else {
-				if err := exec.Command("cp", "pelican", arguments[0]).Run(); err != nil {
-					t.Fatal(err, "Error copying the binary to "+arguments[0])
-				}
-				defer cleanupBinary(arguments[0])
+			if err := exec.Command("cp", pelicanBinary, arguments[0]).Run(); err != nil {
+				t.Fatal(err, "Error copying the binary to "+arguments[0])
 			}
+			defer cleanupBinary(arguments[0])
 		}
 
 		// Run the test binary with the BE_CRASHER environment variable set.
@@ -254,9 +248,24 @@ func TestHandleCLIExecutableAlias(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Read and capture stdout and stderr.
-		gotBytes, _ := io.ReadAll(stdout)
-		errBytes, _ := io.ReadAll(stderr)
+		// Read stdout and stderr CONCURRENTLY. Reading one stream fully before
+		// the other can deadlock: if the child fills the unread stream's pipe
+		// buffer it blocks on write, while we block reading the first stream
+		// that never reaches EOF. The stashcp/plugin aliases emit help text and
+		// init logs to stderr, which on Windows (smaller pipe buffers) easily
+		// exceeds the buffer and previously hung the test until the CI timeout.
+		var gotBytes, errBytes []byte
+		var readWg sync.WaitGroup
+		readWg.Add(2)
+		go func() {
+			defer readWg.Done()
+			gotBytes, _ = io.ReadAll(stdout)
+		}()
+		go func() {
+			defer readWg.Done()
+			errBytes, _ = io.ReadAll(stderr)
+		}()
+		readWg.Wait()
 
 		// Wait for the command to finish.
 		err := cmd.Wait()

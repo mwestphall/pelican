@@ -34,18 +34,22 @@ import (
 )
 
 func checkConfigFileReadable(fileName string, errMsg string) error {
-	if _, err := os.Open(fileName); errors.Is(err, os.ErrNotExist) {
+	f, err := os.Open(fileName)
+	if errors.Is(err, os.ErrNotExist) {
 		return errors.New(fmt.Sprintf("%v: the specified path in the configuration (%v) "+
 			"does not exist", errMsg, fileName))
 	} else if err != nil {
 		return errors.New(fmt.Sprintf("%v; an error occurred when reading %v: %v", errMsg,
 			fileName, err.Error()))
 	}
+	// The open was only a readability probe; close it so we don't leak an FD
+	// on every server start (this runs per required config/cert file).
+	f.Close()
 	return nil
 }
 
 func CheckDefaults(server server_structs.XRootDServer) error {
-	requiredConfigs := []param.StringParam{param.Server_TLSCertificate, param.Server_TLSKey, param.Xrootd_RobotsTxtFile}
+	requiredConfigs := []param.StringParam{param.Server_TLSCertificateChain, param.Server_TLSKey, param.Xrootd_RobotsTxtFile}
 	for _, configName := range requiredConfigs {
 		mgr := configName.GetString()
 		if mgr == "" {
@@ -75,7 +79,7 @@ func CheckDefaults(server server_structs.XRootDServer) error {
 	}
 
 	// TODO: Could upgrade this to a check for a cert in the file...
-	if err := checkConfigFileReadable(param.Server_TLSCertificate.GetString(),
+	if err := checkConfigFileReadable(param.Server_TLSCertificateChain.GetString(),
 		"A TLS certificate is required to serve HTTPS"); err != nil {
 		return err
 	}

@@ -1,11 +1,9 @@
 import { CapabilitiesChip, Dropdown, InformationSpan } from '@/components';
-import { Box, Grid, Typography } from '@mui/material';
-import DirectoryTree from '@/components/DirectoryTree';
+import { Box, Grid } from '@mui/material';
 import React from 'react';
 import { SinglePointMap } from '@/components/Map';
 import { ServerCapabilitiesTable } from '@/components/ServerCapabilitiesTable';
 import { Capabilities, ServerDetailed, ServerGeneral } from '@/types';
-import { Capability } from '@/components/configuration';
 
 interface DirectorDropdownProps {
   server: ServerGeneral | ServerDetailed;
@@ -20,9 +18,26 @@ export const DirectorDropdown = ({
     <>
       <Dropdown transition={transition} flexDirection={'column'}>
         <Grid container spacing={1}>
-          <Grid item xs={12} md={7}>
+          <Grid
+            size={{
+              xs: 12,
+              md: 7,
+            }}
+          >
             <InformationSpan name={'Type'} value={server.type} />
-            <InformationSpan name={'Status'} value={server.healthStatus} />
+            <InformationSpan name={'Version'} value={server.version} />
+            <InformationSpan
+              name={'In Downtime'}
+              value={server.filtered ? 'True' : 'False'}
+            />
+            <InformationSpan
+              name={'Server Status'}
+              value={server.serverStatus}
+            />
+            <InformationSpan
+              name={'XRootD Health Test'}
+              value={server.healthStatus}
+            />
             <InformationSpan name={'URL'} value={server.url} />
             <InformationSpan
               name={'Longitude'}
@@ -33,7 +48,12 @@ export const DirectorDropdown = ({
               value={server.latitude.toString()}
             />
           </Grid>
-          <Grid item xs={12} md={5}>
+          <Grid
+            size={{
+              xs: 12,
+              md: 5,
+            }}
+          >
             <Box
               borderRadius={1}
               height={'100%'}
@@ -48,9 +68,11 @@ export const DirectorDropdown = ({
             </Box>
           </Grid>
         </Grid>
-        <Box sx={{ my: 1 }}>
-          <ServerCapabilitiesTable server={server} />
-        </Box>
+        {['Origin', 'Namespace'].includes(server?.type) && (
+          <Box sx={{ my: 1 }}>
+            <ServerCapabilitiesTable server={server} />
+          </Box>
+        )}
       </Dropdown>
     </>
   );
@@ -68,7 +90,14 @@ export const CapabilitiesRow = ({
       {Object.entries(capabilities).map(([key, value]) => {
         const castKey = key as keyof Capabilities;
         return (
-          <Grid item md={12 / 5} sm={12 / 4} xs={12 / 2} key={key}>
+          <Grid
+            key={key}
+            size={{
+              md: 12 / 5,
+              sm: 12 / 4,
+              xs: 12 / 2,
+            }}
+          >
             <CapabilitiesChip
               name={key}
               value={value}

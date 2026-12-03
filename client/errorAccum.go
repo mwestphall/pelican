@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, University of Nebraska-Lincoln
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -19,6 +19,7 @@
 package client
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -26,10 +27,29 @@ import (
 	"strings"
 	"time"
 
-	grab "github.com/opensaucerer/grab/v3"
-
+	"github.com/pelicanplatform/pelican/error_codes"
 	"github.com/pelicanplatform/pelican/pelican_url"
 )
+
+// PermissionDeniedError is returned when a 403 status code is received.
+// The message is generated based on the token's validity.
+type PermissionDeniedError struct {
+	message string
+	expired bool
+	noToken bool // true when no token was sent (e.g., public namespace via stale cache)
+}
+
+// credentialRefused spells out the 403 above for a reader who does not know
+// the status codes. It describes a read; a write's 403 has other causes, so
+// callers on a write path should say what a refusal means there instead.
+const credentialRefused = "your credential does not grant access to this object"
+
+func (e *PermissionDeniedError) Error() string {
+	if e.message == "" {
+		return "permission denied: " + credentialRefused
+	}
+	return e.message
+}
 
 type (
 	TimestampedError struct {
@@ -137,50 +157,31 @@ func (te *TransferErrors) UserError() string {
 
 // IsRetryable will return true if the error is retryable
 func IsRetryable(err error) bool {
-	if errors.Is(err, &SlowTransferError{}) {
+	// Special case: PermissionDeniedError has dynamic retryability based on token state.
+	// Check this before the general PelicanError check since it's always wrapped but needs special handling.
+	// Retryable if: token was expired (we'll get a new one) or no token was sent (we may try with one).
+	var pde *PermissionDeniedError
+	if errors.As(err, &pde) {
+		return pde.expired || pde.noToken
+	}
+
+	// Check if it contains a TLS AlertError, which should always be retryable
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
 		return true
 	}
-	if errors.Is(err, grab.ErrBadLength) {
-		return false
+
+	// Check if it's a wrapped PelicanError - use its metadata
+	var pe *error_codes.PelicanError
+	if errors.As(err, &pe) {
+		return pe.IsRetryable()
 	}
+
+	// Fall back to legacy checks for unwrapped errors
 	if errors.Is(err, pelican_url.MetadataTimeoutErr) {
 		return true
 	}
-	// There's little a user can do about a TCP connection reset besides retry; if it
-	// was due to the server crashing, then on a subsequent retry they should get a different
-	// error message (connection refused).
-	if errors.Is(err, &NetworkResetError{}) {
-		return true
-	}
-	if errors.Is(err, &StoppedTransferError{}) {
-		return true
-	}
-	if errors.Is(err, &allocateMemoryError{}) {
-		return true
-	}
-	if errors.Is(err, &dirListingNotSupportedError{}) {
-		// false because we cannot automatically retry, the user must change the url to use a different origin/namespace
-		// that enables dirlistings or the admin must enable dirlistings on the origin/namespace
-		return false
-	}
-	if errors.Is(err, &HeaderTimeoutError{}) {
-		return true
-	}
-	var cse *ConnectionSetupError
-	if errors.As(err, &cse) {
-		if sce, ok := cse.Unwrap().(grab.StatusCodeError); ok {
-			switch int(sce) {
-			case http.StatusInternalServerError:
-			case http.StatusBadGateway:
-			case http.StatusServiceUnavailable:
-			case http.StatusGatewayTimeout:
-				return true
-			default:
-				return false
-			}
-		}
-		return true
-	}
+
 	var hep *HttpErrResp
 	if errors.As(err, &hep) {
 		switch int(hep.Code) {
@@ -194,7 +195,6 @@ func IsRetryable(err error) bool {
 		}
 	}
 
-	// If we have a timeout error, we are retryable
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true

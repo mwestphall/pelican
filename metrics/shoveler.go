@@ -90,9 +90,16 @@ func configShoveler(c *shoveler.Config) error {
 	} else { // Stomp
 		viper.SetDefault("Shoveler.Topic", "xrootd.shoveler")
 
-		c.StompUser = param.Shoveler_StompUsername.GetString()
-		log.Debugln("STOMP User:", c.StompUser)
-		c.StompPassword = param.Shoveler_StompPassword.GetString()
+		passwordLocation := param.Shoveler_PasswordLocation.GetString()
+		if passwordLocation != "" {
+			passwordContents, err := os.ReadFile(passwordLocation)
+			if err != nil {
+				return fmt.Errorf("Unable to read password file for Shoveler: %s", err.Error())
+			}
+			c.StompPassword = strings.TrimSpace(string(passwordContents))
+		} else {
+			c.StompPassword = ""
+		}
 
 		// Get the STOMP URL
 		c.StompURL, err = url.Parse(param.Shoveler_URL.GetString())
@@ -184,7 +191,7 @@ func packageUdp(packet []byte, remote *net.UDPAddr) ([]byte, error) {
 	return b, nil
 }
 
-func LaunchShoveler(ctx context.Context, egrp *errgroup.Group, metricsPort int) (int, error) {
+func LaunchShoveler(ctx context.Context, egrp *errgroup.Group) (int, error) {
 	shovelerLogger = log.WithField("component", "shoveler")
 	shoveler.SetLogger(shovelerLogger)
 
@@ -195,7 +202,12 @@ func LaunchShoveler(ctx context.Context, egrp *errgroup.Group, metricsPort int) 
 
 	shovelerLogger.Infoln("Starting xrootd-monitoring-shoveler...")
 
-	viper.Set("queue_directory", param.Shoveler_QueueDirectory.GetString())
+	// Note that this param setting is a total HACK. It relies on the fact that the shoveler library
+	// itself uses viper and shares a global viper instance with Pelican. We should find a way to
+	// get away from this in the future...
+	if err := param.SetRaw("queue_directory", param.Shoveler_QueueDirectory.GetString()); err != nil {
+		return -1, err
+	}
 
 	// Start the message queue
 	cq := shoveler.NewConfirmationQueue()
@@ -238,15 +250,6 @@ func LaunchShoveler(ctx context.Context, egrp *errgroup.Group, metricsPort int) 
 	// Create the UDP forwarding destinations
 	var udpDestinations []net.Conn
 
-	// By default, forward to metrics endpoint for Prometheus metrics
-	// TODO: integrate metrics to shoveler and remove the forwarding
-	metricsEndpoint := fmt.Sprint("127.0.0.1:", metricsPort)
-	udpConn, err := net.Dial("udp", metricsEndpoint)
-	if err != nil {
-		shovelerLogger.Warningln("Unable to connect to metrics endpoint:", metricsEndpoint, err)
-	}
-	udpDestinations = append(udpDestinations, udpConn)
-
 	if len(config.DestUdp) > 0 {
 		for _, dest := range config.DestUdp {
 			udpConn, err := net.Dial("udp", dest)
@@ -270,21 +273,27 @@ func LaunchShoveler(ctx context.Context, egrp *errgroup.Group, metricsPort int) 
 		return nil
 	})
 
-	go func() {
+	egrp.Go(func() error {
 		var buf [65536]byte
 		for {
 			rlen, remote, err := conn.ReadFromUDP(buf[:])
 
 			if errors.Is(err, net.ErrClosed) {
-				return
+				return nil
 			} else if err != nil {
 				// output errors
-				shovelerLogger.Errorln("Failed to read from UDP connection:", err)
+				shovelerLogger.Errorln("Failed to read from UDP connection while aggregating monitoring packet from XRootD:", err)
 				// If we failed to read from the UDP connection, I'm not
 				// sure what to do, maybe just continue as if nothing happened?
 				continue
 			}
 			shoveler.PacketsReceived.Inc()
+
+			err = handlePacket(buf[:rlen])
+			if err != nil {
+				shovelerLogger.Errorln("Pelican failed to handle monitoring packet received from the Shoveler:", err)
+				continue
+			}
 
 			if config.Verify && !shoveler.VerifyPacket(buf[:rlen]) {
 				shoveler.ValidationsFailed.Inc()
@@ -310,7 +319,42 @@ func LaunchShoveler(ctx context.Context, egrp *errgroup.Group, metricsPort int) 
 			}
 
 		}
-	}()
+	})
+
+	// Launch a goroutine that reads internally-generated monitoring packets
+	// from the internal channel (produced by the POSIXv2/HTTP backend) and
+	// enqueues them for the shoveler. These packets are NOT passed through
+	// handlePacket() because Prometheus metrics are already collected at the
+	// HTTP layer, avoiding double-counting.
+	internalCh := GetInternalMonitorChan()
+	egrp.Go(func() error {
+		// Use the shoveler's listening address as the synthetic remote for
+		// packaging. This identifies the origin of internally-generated packets.
+		syntheticRemote := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: addr.Port}
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case packet, ok := <-internalCh:
+				if !ok {
+					return nil
+				}
+				msg, err := packageUdp(packet, syntheticRemote)
+				if err != nil {
+					shovelerLogger.Error("Failed to package internal monitoring packet:", err)
+					continue
+				}
+				cq.Enqueue(msg)
+
+				// Forward to UDP destinations as well
+				for _, udpConn := range udpDestinations {
+					if _, err := udpConn.Write(msg); err != nil {
+						shovelerLogger.Errorln("Failed to send internal monitoring packet to UDP destination "+udpConn.RemoteAddr().String()+":", err)
+					}
+				}
+			}
+		}
+	})
 
 	return addr.Port, nil
 }

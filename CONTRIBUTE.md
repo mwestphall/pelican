@@ -4,59 +4,62 @@ Welcome! We are glad that you want to contribute to the Pelican project! 💖
 
 As you get started, you are in the best position to give us feedback on areas of our project that we need help with including:
 
-* Problems found during setting up a new developer environment
-* Gaps in our Quickstart Guide or documentation
-* Bugs in our automation scripts
+- Problems found during setting up a new developer environment
+- Gaps in our Quickstart Guide or documentation
+- Bugs in our automation scripts
 
 If anything doesn't make sense, or doesn't work when you run it, please open a [bug report](https://github.com/PelicanPlatform/pelican/issues/new?assignees=&labels=bug&projects=&template=bug_report.md&title=) and let us know!
 
 ## Quicklinks
 
-* [Ways to Contribute](#ways-to-contribute)
-* [Tech Stack](#tech-stack)
-* [Getting Started](#getting-started)
-  * [Issues](#issues)
-  * [Pull Requests](#pull-requests)
-* [Development Environment Setup](#development-environment-setup)
-* [Ask for Help](#ask-for-help)
-
+- [Ways to Contribute](#ways-to-contribute)
+- [Tech Stack](#tech-stack)
+- [Getting Started](#getting-started)
+  - [Issues](#issues)
+  - [Pull Requests](#pull-requests)
+  - [Pull Requests that Modify Pelican's Dependencies](#pull-requests-that-modify-pelicans-dependencies)
+- [Development Environment Setup](#development-environment-setup)
+- [Code Quality Tools](#code-quality-tools)
+  - [Using Pre-commit Hooks](#using-pre-commit-hooks)
+- [Ask for Help](#ask-for-help)
 
 ## Ways to Contribute
 
 We welcome many different types of contributions including:
 
-* New features
-* Builds, CI/CD
-* Bug fixes
-* Documentation
+- New features
+- Builds, CI/CD
+- Bug fixes
+- Documentation
 
 ## Tech Stack
 
 Pelican is developed based on the following tech stack:
 
-* Pelican Server/Client
-  * [Go](https://go.dev/)
-  * [Gin](https://gin-gonic.com/) (HTTP server), [Viper](https://github.com/spf13/viper) (Configuration), [Cobra](https://cobra.dev/) (CLI), [Logrus](https://github.com/sirupsen/logrus) (Logging), [Gorm](https://gorm.io/) (ORM), [Goose](https://github.com/pressly/goose) (Database migration)
-  * [OpenAPI V2.0](https://swagger.io/specification/v2/): API documentation
-  * [SQLite](https://www.sqlite.org/): Database
-* Pelican Server Website
-  * [TypeScript](https://www.typescriptlang.org/)
-  * [React](https://react.dev/)
-  * [Next.js](https://nextjs.org/)
+- Pelican Server/Client
+  - [Go](https://go.dev/)
+  - [Gin](https://gin-gonic.com/) (HTTP server), [Viper](https://github.com/spf13/viper) (Configuration), [Cobra](https://cobra.dev/) (CLI), [Logrus](https://github.com/sirupsen/logrus) (Logging), [Gorm](https://gorm.io/) (ORM), [Goose](https://github.com/pressly/goose) (Database migration)
+  - [OpenAPI V2.0](https://swagger.io/specification/v2/): API documentation
+  - [SQLite](https://www.sqlite.org/): Database
+- Pelican Server Website
+  - [TypeScript](https://www.typescriptlang.org/)
+  - [React](https://react.dev/)
+  - [Next.js](https://nextjs.org/)
 
 In addition, Pelican services rely on the following software dependencies:
-* [XRootD](https://xrootd.slac.stanford.edu/): Underlying storage management software for Pelican Origin and Caches
-* [Prometheus](https://prometheus.io/): Server observability and monitoring
-* [OA4MP](https://github.com/ncsa/oa4mp): OAuth Server
+
+- [XRootD](https://xrootd.org/): Underlying storage management software for Pelican Origin and Caches
+- [Prometheus](https://prometheus.io/): Server observability and monitoring
+- [OA4MP](https://github.com/ncsa/oa4mp): OAuth Server
 
 ## Getting Started
 
 Contributions are made to this repo via Issues and Pull Requests (PRs). A few general guidelines that cover both:
 
-* To report security vulnerabilities, please follow our [Security Policy](SECURITY.md).
-* Search for existing Issues and PRs before creating your own.
-* We work hard to makes sure issues are handled in a timely manner but depending on the priorities and developer availability, it could take a while to investigate the root cause.
-* A friendly ping in the comment thread to the submitter or a contributor can help draw attention if your issue is blocking.
+- To report security vulnerabilities, please follow our [Security Policy](SECURITY.md).
+- Search for existing Issues and PRs before creating your own.
+- We work hard to makes sure issues are handled in a timely manner but depending on the priorities and developer availability, it could take a while to investigate the root cause.
+- A friendly ping in the comment thread to the submitter or a contributor can help draw attention if your issue is blocking.
 
 ### Issues
 
@@ -86,29 +89,65 @@ After you open the PR, it is required that at least one core contributor reviews
 In general, we follow the ["fork-and-pull" Git workflow](https://github.com/susam/gitpr)
 
 1. Fork the repository to your own Github account
-2. Clone the project to your machine
-3. Create a branch locally with a succinct but descriptive name
-4. Commit changes to the branch
-5. Following any formatting and testing guidelines specific to this repo
-6. Push changes to your fork
-7. Open a PR in our repository and follow the PR template so that we can efficiently review the changes.
+1. Clone the project to your machine
+1. Create a branch locally with a succinct but descriptive name
+1. Commit changes to the branch
+1. Following any formatting and testing guidelines specific to this repo
+1. Push changes to your fork
+1. Open a PR in our repository and follow the PR template so that we can efficiently review the changes.
+
+### Pull Requests that Modify Pelican's Dependencies
+
+Due to how Pelican's build and test workflows are structured, any proposed development that makes changes to the packages installed into [the container images](images/Dockerfile) must be split into two separate PRs: one for updating the packages, and one for the other changes, e.g., to code, that depend on those updated packages being present.
+
+It is possible to test the combined affect of these PRs on your fork, albeit with a bit of work. We ask that you go through this extra work because it serves no one well if the proposed changes to the packages do not actually support your other proposed changes.
+
+First, you will need access to a container image registry where you can push and pull images, and where you can create a "robot" account with similar privileges. Do not give GitHub Actions access to your own credentials.
+
+Second, you will need to do the following:
+
+1. Enable the running of GitHub Actions on your fork. They are disabled by default.
+
+1. Update [.github/workflows/build-and-test.yml](.github/workflows/build-and-test.yml) with your GitHub fork and corresponding container image registry. (At the discretion of Pelican's core contributors, this change can be merged into the main [PelicanPlatform/pelican](https://github.com/PelicanPlatform/pelican) repository.)
+
+1. Add `PELICAN_HARBOR_ROBOT_USER` and `PELICAN_HARBOR_ROBOT_PASSWORD` repository secrets to your fork, with contents befitting of their names. (The image registry used by Pelican is implemented by [Harbor](https://goharbor.io/), hence the secrets' names, but any Docker-like registry should work.)
+
+1. As needed, create a new release or pre-release on your fork. The tag should be a [semver](https://semver.org/) tag following Pelican's release tagging scheme. The branch should be the one that you will eventually use to create pull requests against the main [PelicanPlatform/pelican](https://github.com/PelicanPlatform/pelican) repo.
+
+1. Review the results of the GitHub Actions that were triggered.
+
+1. Delete releases and pre-releases, and their corresponding tags, as needed to keep your fork clean.
 
 ## Development Environment Setup
 
-We use Docker containers and VSCode Dev Container to setup our dev environment. We provide a pre-build Docker image for developers, which includes all the development dependencies. We also adapt additional container recipes for website development.
+We use Docker containers and VSCode Dev Container to setup our dev environment. We provide a pre-build Docker image for developers, which includes all the development dependencies. The repository includes a devcontainer configuration that works with both GitHub Codespaces and local VS Code Dev Containers.
 
-### Before Start
+### Option 1: GitHub Codespaces (Quickest)
+
+For quick fixes or contributions, you can use GitHub Codespaces to develop in the browser:
+
+1. Navigate to the [Pelican repository](https://github.com/PelicanPlatform/pelican) (or your fork) on GitHub
+1. Click the "Code" button and select "Codespaces"
+1. Click "Create codespace on main" (or your branch)
+1. Wait for the container to build and start - you'll have a fully-configured development environment in your browser!
+
+The devcontainer will automatically install all necessary dependencies and tools.
+
+### Option 2: Local Development with VS Code Dev Containers
+
+For a local development environment:
+
+#### Before Start
 
 [Fork](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo#forking-a-repository) Pelican repository and [Clone](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo#cloning-your-forked-repository) your fork to your machine. The link is pointing to GitHub instructions where they use a demo repository. You need to replace it by https://github.com/PelicanPlatform/pelican
 
-### Install and Start Docker
+#### Install and Start Docker
 
 Follow the [instruction](https://docs.docker.com/get-docker/) from Docker to download and install Docker. You need Docker for running the development container.
 
 After installation, for macOS and Windows user, start your Docker Desktop app and wait for a couple of minutes for Docker to start. If the whale icon is animated, it is probably still in the process of starting. You can click on the icon to see the status.
 
 ![docker-image](./docs/images/docker-startup.png)
-
 
 Run the following command to test your installation (the exact version may be different from what's shown below):
 
@@ -117,86 +156,37 @@ $ docker --version
 Docker version 25.0.2, build 29cf629
 ```
 
-### Install VScode
+#### Install VScode
 
 Follow the [instruction](https://code.visualstudio.com/download) to download and install VSCode. This is the IDE we use to develop Pelican.
 
-Additionally, VSCode has a nice feature called Dev Container to streamline development inside a Docker container. We will go through how to set that up later.
+Additionally, VSCode has a nice feature called Dev Container to streamline development inside a Docker container.
 
-### Pull Development Container
+#### Setup Dev Container
 
-We host our dev container at `hub.opensciencegrid.org/pelican_platform/pelican-dev:latest-itb`. Pull the container with the following command:
+The repository now includes a `.devcontainer` configuration, so you don't need to create it manually!
 
-```bash
-$ docker pull hub.opensciencegrid.org/pelican_platform/pelican-dev:latest-itb
+- Open your Pelican clone in VSCode
 
-latest-itb: Pulling from pelican_platform/pelican-dev
-Digest: sha256:9c49600a6edef303a9850584a548955f747b83661a7f536486523e3ade424997
-Status: Downloaded newer image for hub.opensciencegrid.org/pelican_platform/pelican-dev:latest-itb
-hub.opensciencegrid.org/pelican_platform/pelican-dev:latest-itb
-```
-
-### Setup Development Folder Structure
-
-To make it easier configuring your local Pelican instance, we will store all the configuration files in a central spot. This includes the configuration for the Dev Container as well. To do so, you will need to create the following folder structure:
-
-* Create a "development" folder as the root folder for the project
-
-  ```bash
-  $ mkdir pelican-dev
-  ```
-
-* Move your Pelican clone to the `pelican-dev` folder
-
-  ```bash
-  $ mv pelican pelican-dev
-  ```
-
-* Go inside the `pelican-dev` folder, which should look like this:
-
-  ```bash
-  $ cd pelican-dev
-  $ ls
-  pelican
-  ```
-
-### Setup Dev Container
-
-* Open `pelican-dev` folder in VSCode
-* Install the [Dev Container plugin](vscode:extension/ms-vscode-remote.remote-containers)
+- Install the [Dev Container extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers)
 
   ![dev-container-screenshot](./docs/images/dev-container.png)
 
-* Check installation
-  With the Dev Containers extension installed, you will see a new Status bar item at the far left.
+- Check installation: With the Dev Containers extension installed, you will see a new Status bar item at the far left.
 
   ![dev-container-icon](./docs/images/dev-container-bl-icon.png)
 
-* Create a new folder named `.devcontainer` and create a new file named `devcontainer.json` in the folder. This is where the configuration of Dev Container lives. Below is what your folder will look like after creating the files:
+- Reopen in Container: Click the Dev Container icon on the bottom left corner to open the menu. Click "Reopen in Container" to reopen your VSCode workspace in the dev container.
 
-  ![dev-container-folder](./docs/images/dev-container-folder.png)
+  ![dev-container-reopen](./docs/images/dev-container-reopen.png)
 
+  VS Code will automatically detect the `.devcontainer/devcontainer.json` configuration and use it.
 
-* Copy and paste the provided configuration at [here](./dev/devcontainer.json) to `devcontainer.json`:
-
-  ![dev-container-copy-config](./docs/images/dev-container-copy-config.png)
-
-* Save the file and reopen your workspace in the dev container
-
-  * `cmd + s` (macOS) or `ctrl + s` (Windows) to save the file
-  * Click the Dev Container icon on the bottom left corner to open the menu. Click "Reopen in Container" to reopen your VSCode workspace in the dev container.
-
-    ![dev-container-reopen](./docs/images/dev-container-reopen.png)
-
-* Wait for Dev Container to start
-
-  There will be a loading snackbar at the bottom-right corner while the Dev Container is starting. After a few seconds VSCode will be refreshed.
+- Wait for Dev Container to start: There will be a loading notification at the bottom-right corner while the Dev Container is starting. The first time may take several minutes as it pulls the development container image (`hub.opensciencegrid.org/pelican_platform/pelican-dev:latest-itb`).
 
   ![dev-container-loading](./docs/images/dev-container-loading.png)
 
-* Check you are connected to the Dev Container
-
-  Once you are connected to the Dev Container, the bottom left status will show your connection status:
+- Check you are connected to the Dev Container: Once connected, the bottom left status will show your connection status:
 
   ![dev-container-status](./docs/images/dev-container-status.png)
 
@@ -206,26 +196,22 @@ We use [GoReleaser](https://goreleaser.com/) to manage compiling and distributin
 
 ![vscode-start-terminal](./docs/images/vscode-start-terminal.png)
 
-> **Note**: the VSCode terminal you opened is connected to the *development container*, not your host machine. We will work inside the container for the rest of the instructions. Also note that the Dev Container plugin **mounts** your `pelican-dev` folder on your machine to the container, and any changes to your local `pelican-dev` folder is synced to the container.
+> **Note**: the VSCode terminal you opened is connected to the *development container*, not your host machine. We will work inside the container for the rest of the instructions. The Dev Container automatically mounts your repository to the container and syncs any changes. In Codespaces, the repository is mounted at `/workspaces/pelican`. In local Dev Containers, the path depends on where you cloned the repository.
 
-First, in the terminal, navigate to the `pelican` folder:
-
-
-```bash
-$ cd pelican
-```
-
-Run the following command:
+Navigate to the repository root in the terminal (if not already there) and run the following commands:
 
 ```bash
-$ goreleaser build --single-target --clean --snapshot
+$ make goreleaser-config
+$ goreleaser build --single-target --clean --snapshot --config .goreleaser.generated.yml
 ```
 
 Where:
-* `build` is the command to build Pelican binaries
-* `--single-target` is the argument to only build one binary that fits to your machine. By default, GoReleaser will build binaries for Linux, macOS, Windows, etc. For development purpose, you should only need one binary.
-* `--clean` is the argument to remove existing build directory before building
-* `--snapshot` is the argument to only build for development and testing, not for releasing
+
+- `build` is the command to build Pelican binaries
+- `--single-target` is the argument to only build one binary that fits to your machine. By default, GoReleaser will build binaries for Linux, macOS, Windows, etc. For development purpose, you should only need one binary.
+- `--clean` is the argument to remove existing build directory before building
+- `--snapshot` is the argument to only build for development and testing, not for releasing
+- `--config .goreleaser.generated.yml` tells GoReleaser to use the generated Pelican config file
 
 The build takes around 1-3 minutes to finish. It usually takes longer if this is your first time build Pelican. The following output means the build is successful:
 
@@ -241,10 +227,11 @@ The build takes around 1-3 minutes to finish. It usually takes longer if this is
   • thanks for using goreleaser!
 ```
 
-The built artifacts including the binary are located under `pelican/dist`, the binary file for your OS should be located at `pelican/dist/pelican_linux_arm64/` if you are running an ARM machine.
+The built artifacts are located in the `dist` directory. The binary location depends on your system architecture (e.g., `dist/pelican_linux_arm64/pelican` for ARM64, `dist/pelican_linux_amd64/pelican` for AMD64).
 
 ```bash
-$ cd /workspaces/pelican-dev/pelican/dist/pelican_linux_arm64
+# Navigate to the appropriate directory based on your architecture
+$ cd dist/pelican_linux_*/
 $ ls
 pelican
 ```
@@ -253,62 +240,72 @@ Now you are able to run the built Pelican binary.
 
 ### Configure Pelican
 
-If you are developing Pelican _Client_, you may skip the following content and dive right into it. However, if you are developing Pelican _Server_ components (Registry, Director, Origin, and Cache) or you want to set up your local federation. Follow the instruction below to configure Pelican.
+If you are developing Pelican _Client_, you may skip the following content and dive right into it. However, if you are developing Pelican _Server_ components (Registry, Director, Origin, and Cache) or you want to set up your local federation, follow the instruction below to configure Pelican.
 
-* Setup a config file on your host machine
-    * Create a new file in your VSCode workspace called `pelican.yaml`
-    * Copy and paste the following content to the file:
-      ```yaml
-      TLSSkipVerify: true
-      ```
-* Link the config file to the Pelican config location
-    The default location for Pelican config file is at `/etc/pelican/pelican.yaml` for root user. For non-root user, it's at `~/.config/pelican/pelican.yaml`
+- Setup a config file
 
-    * Go to `pelican-dev` folder in the container
-    * Run the following command:
-      ```bash
-      $ rm -f /etc/pelican/pelican.yaml # Removes the default configuration file
-      $ ln -s /workspaces/pelican-dev/pelican.yaml /etc/pelican/pelican.yaml # Soft link to your config file the Pelican config location
-      ```
-    * Verify that the file is linked:
-      ```bash
-      $ cat /etc/pelican/pelican.yaml
-      TLSSkipVerify: true
-      ```
+  - Create a new file in your repository root called `pelican.yaml`
+  - Copy and paste the following content to the file:
+    ```yaml
+    TLSSkipVerify: true
+    ```
 
-* Create an empty file named `oidc-client-id` under `pelican-dev` folder and link to `/etc/pelican/oidc-client-id`. This file is required to run Pelican Registry and any other Pelican services if you want to enable server website login through OAuth.
+- Link the config file to the Pelican config location The default location for Pelican config file is at `/etc/pelican/pelican.yaml` for root user. For non-root user, it's at `~/.config/pelican/pelican.yaml`
 
-* Create an empty file named `oidc-client-secret` and link it to `/etc/pelican/oidc-client-secret`. This is the OAuth client secret required for OAuth login.
+  - Navigate to your repository root directory and run the following commands:
+
+    ```bash
+    # Verify you're in the repository root (should show pelican.yaml)
+    $ ls pelican.yaml
+    pelican.yaml
+
+    # Remove default config and create symlink
+    $ rm -f /etc/pelican/pelican.yaml
+    $ ln -s "$PWD/pelican.yaml" /etc/pelican/pelican.yaml
+    ```
+
+  - Verify that the symlink was created correctly:
+
+    ```bash
+    $ cat /etc/pelican/pelican.yaml
+    TLSSkipVerify: true
+    ```
+
+- Create an empty file named `oidc-client-id` in your repository root and link to `/etc/pelican/oidc-client-id`. This file is required to run Pelican Registry and any other Pelican services if you want to enable server website login through OAuth.
+
+- Create an empty file named `oidc-client-secret` and link it to `/etc/pelican/oidc-client-secret`. This is the OAuth client secret required for OAuth login.
 
 Don't worry about the content of the files for now. We will set them up later.
 
-* Get your [MaxMind](https://dev.maxmind.com/geoip/docs/databases/city-and-country) license key for running Pelican Director. Follow the instruction from our [docs](https://docs.pelicanplatform.org/serving_a_federation#get-maxmind-license-key-required) website. The license is free.
+- Get your [MaxMind](https://dev.maxmind.com/geoip/docs/databases/city-and-country) license key for running Pelican Director. Follow the instruction from our [docs](https://docs.pelicanplatform.org/serving_a_federation#get-maxmind-license-key-required) website. The license is free.
 
-* Use the [template configuration file](./dev/dev_pelican.yaml) to start off. Copy and paste the content to your `pelican.yaml` file.
+- Use the [template configuration file](./dev/dev_pelican.yaml) to start off. Copy and paste the content to your `pelican.yaml` file.
 
-At this point, your VSCode workspace should have the following files and directories:
+At this point, your repository should have the following files in the root directory:
 
-![vscode-ws-after-config](./docs/images/vscode-ws-after-config.png)
-
-Where:
-* `.devcontainer` is the Dev Container configuration files
-* `oidc-client-id` is the empty file for OAuth client ID
-* `oidc-client-secret` is the empty file for OAuth client secret
-* `pelican` is the Pelican source code repository
-* `pelican.yaml` is your Pelican configuration file
+- `.devcontainer/` - The Dev Container configuration files (automatically included in the repository)
+- `oidc-client-id` - The empty file for OAuth client ID (created by you)
+- `oidc-client-secret` - The empty file for OAuth client secret (created by you)
+- `pelican.yaml` - Your Pelican configuration file (created by you)
+- (Plus all the existing repository files and directories)
 
 ### Run Pelican Client
 
-To run Pelican client, go to the folder where the built binary is located:
+To run Pelican client, navigate to the folder where the built binary is located:
 
 ```bash
-$ cd /workspaces/pelican-dev/pelican/dist/pelican_linux_arm64
+# List available build outputs to find your architecture
+$ ls dist/
+# pelican_linux_amd64  pelican_linux_arm64  ...
+
+# Navigate to the appropriate directory for your architecture
+$ cd dist/pelican_linux_*/
 ```
 
 and run Pelican client to fetch an object:
 
 ```bash
-$ ./pelican object copy -f https://osg-htc.org /ospool/uc-shared/public/OSG-Staff/validation/test.txt downloaded-testfile.txt
+$ ./pelican object copy -f https://osg-htc.org /pelicanplatform/test/hello-world.txt downloaded-testfile.txt
 ```
 
 This will download a test file from our OSDF federation to your current working directory. Check the object is downloaded:
@@ -342,10 +339,55 @@ $ hostname
 To start "federation in a box", run the following command instead:
 
 ```bash
-./pelican serve --module director,registry,origin,cache
+./pelican-server serve --module director,registry,origin,cache
 ```
 
 This will spin up a fully functional Pelican local federation for you.
+
+## Code Quality Tools
+
+### Using Pre-commit Hooks
+
+We use [pre-commit](https://pre-commit.com/) to automatically run a variety of code quality checks before you commit your changes. This helps maintain consistent code quality across the project and catches common issues early in the development process.
+
+#### Why We Use Pre-commit
+
+Pre-commit hooks automatically check your code for issues when you run `git commit`, helping to:
+
+- **Catch formatting issues**: Automatically fix trailing whitespace, ensure files end with newlines, and format markdown files
+- **Prevent common mistakes**: Check for large files being accidentally committed, validate YAML syntax
+- **Enforce code quality**: Run linters like `golangci-lint` for Go code and `shellcheck` for shell scripts
+- **Fix typos**: Automatically detect and suggest fixes for spelling errors using the `typos` checker
+- **Save review time**: Fix issues locally before creating a PR, reducing back-and-forth during code review
+
+#### Installation and Setup
+
+To set up pre-commit in your local repository clone:
+
+1. Install pre-commit (requires Python 3):
+
+   ```bash
+   $ python3 -m pip install pre-commit
+   ```
+
+1. Install the git hook scripts (from the repository root):
+
+   ```bash
+   $ pre-commit install
+   pre-commit installed at .git/hooks/pre-commit
+   ```
+
+Once installed, pre-commit will automatically run every time you execute `git commit`. If any hooks fail, the commit will be aborted and you'll see the issues that need to be fixed. Many hooks will automatically fix the issues for you - double check what they've changed and if all looks good, just stage the changes and commit again.
+
+#### Skipping Pre-commit (Not Recommended)
+
+If you need to commit without running the hooks (e.g., for a work-in-progress commit), you can use:
+
+```bash
+$ git commit --no-verify -m "WIP: work in progress"
+```
+
+However, this is not recommended for final commits as the CI/CD pipeline runs similar checks and will fail if issues are detected.
 
 ## Ask for Help
 

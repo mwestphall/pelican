@@ -16,15 +16,15 @@
  *
  ***************************************************************/
 
-import { Box } from '@mui/material';
-import { ButtonLink, Sidebar } from '@/components/layout/Sidebar';
-import BuildIcon from '@mui/icons-material/Build';
 import Main from '@/components/layout/Main';
-import { Dashboard, Equalizer, MapOutlined } from '@mui/icons-material';
+import { Navigation } from '@/components/layout/Navigation';
+import NavigationConfiguration from '@/app/navigation';
 
 export const metadata = {
-  title: 'Pelican Director',
-  description: 'Software designed to make data distribution easy',
+  title: {
+    template: '%s | Director',
+    default: 'Director',
+  },
 };
 
 export default function RootLayout({
@@ -33,22 +33,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <Box display={'flex'} flexDirection={'row'}>
-      <Sidebar>
-        <ButtonLink title={'Dashboard'} href={'/director/'}>
-          <Dashboard />
-        </ButtonLink>
-        <ButtonLink title={'Metrics'} href={'/director/metrics/'}>
-          <Equalizer />
-        </ButtonLink>
-        <ButtonLink title={'Map'} href={'/director/map/'}>
-          <MapOutlined />
-        </ButtonLink>
-        <ButtonLink title={'Config'} href={'/config/'}>
-          <BuildIcon />
-        </ButtonLink>
-      </Sidebar>
-      <Main>{children}</Main>
-    </Box>
+    <Navigation config={NavigationConfiguration['director']}>
+      <Main displayMaxmindAttribution={true}>{children}</Main>
+    </Navigation>
   );
 }

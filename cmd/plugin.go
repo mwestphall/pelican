@@ -1,28 +1,32 @@
+//go:build client
+
 /***************************************************************
- *
- * Copyright (C) 2024, University of Nebraska-Lincoln
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you
- * may not use this file except in compliance with the License.  You may
- * obtain a copy of the License at
- *
- *    http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *
- ***************************************************************/
+*
+* Copyright (C) 2026, University of Nebraska-Lincoln
+*
+* Licensed under the Apache License, Version 2.0 (the "License"); you
+* may not use this file except in compliance with the License.  You may
+* obtain a copy of the License at
+*
+*    http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+***************************************************************/
 
 package main
 
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"math/rand"
 	"net/url"
 	"os"
 	"path"
@@ -33,16 +37,18 @@ import (
 	"syscall"
 	"time"
 
+	classad "github.com/PelicanPlatform/classad/classad"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/pelicanplatform/pelican/classads"
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/error_codes"
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pelican_url"
-	"github.com/pelicanplatform/pelican/utils"
+	"github.com/pelicanplatform/pelican/server_structs"
 )
 
 var (
@@ -71,7 +77,21 @@ const (
 	Retryable     = 11
 )
 
+func shouldRequestDirectorDecision() bool {
+	pct := param.Plugin_DirectorDecisionPercentage.GetInt()
+	if pct <= 0 {
+		return false
+	}
+	if pct >= 100 {
+		return true
+	}
+	// We use [0,100) so pct=1 means ~1% and pct=99 means ~99%.
+	return rand.Intn(100) < pct
+}
+
 func init() {
+	rootCmd.AddCommand(rootPluginCmd)
+
 	// Define the file transfer plugin command
 	xferCmd := &cobra.Command{
 		Use:                "transfer",
@@ -86,6 +106,10 @@ func init() {
 }
 
 func stashPluginMain(args []string) {
+	if err := param.Client_IsPlugin.Set(true); err != nil {
+		log.Warningln("Failed to set plugin mode:", err)
+	}
+
 	// Handler function to recover from panics
 	defer func() {
 		if r := recover(); r != nil {
@@ -93,13 +117,28 @@ func stashPluginMain(args []string) {
 			log.Warningln("Panic caused by the following", string(debug.Stack()))
 			ret := fmt.Sprintf("Unrecoverable error (panic) captured in stashPluginMain(): %v", r)
 
-			resultAd := classads.NewClassAd()
-			var resultAds []*classads.ClassAd
+			resultAd := classad.New()
+			var resultAds []*classad.ClassAd
 
 			// Set as failure and add errors
-			resultAd.Set("TransferSuccess", false)
+			err := resultAd.Set("TransferSuccess", false)
+			if err != nil {
+				log.Errorf("Failed to set TransferSuccess: %s", err)
+			}
 			errMsg := writeTransferErrorMessage(ret+";"+strings.ReplaceAll(string(debug.Stack()), "\n", ";"), "")
-			resultAd.Set("TransferError", errMsg)
+			err = resultAd.Set("TransferError", errMsg)
+			if err != nil {
+				log.Errorf("Failed to set TransferError: %s", err)
+			}
+			err = resultAd.Set("TransferRetryable", false) // Panics are not retryable
+			if err != nil {
+				log.Errorf("Failed to set TransferRetryable: %s", err)
+			}
+
+			// Add DeveloperData and TransferErrorData for panic errors
+			panicErr := errors.New(ret)
+			addDataToClassAd(resultAd, nil, panicErr, 1, nil, nil)
+
 			resultAds = append(resultAds, resultAd)
 
 			// Attempt to write our file and bail
@@ -110,7 +149,6 @@ func stashPluginMain(args []string) {
 	}()
 
 	var isConfigErr = false
-	config.InitConfig()
 	configErr := config.InitClient()
 	if configErr != nil {
 		log.Errorf("Problem initializing the Pelican client config: %v", configErr)
@@ -178,18 +216,24 @@ func stashPluginMain(args []string) {
 	// Want to bail here for config fail to see if we want to write an outfile
 	if isConfigErr {
 		// Write our important classAds
-		resultAd := classads.NewClassAd()
-		var resultAds []*classads.ClassAd
+		resultAd := classad.New()
+		var resultAds []*classad.ClassAd
 
 		// Set as failure and add errors
-		resultAd.Set("TransferSuccess", false)
-		errMsg := writeTransferErrorMessage(configErr.Error(), "")
-		resultAd.Set("TransferError", errMsg)
-		if client.ShouldRetry(configErr) {
-			resultAd.Set("TransferRetryable", true)
-		} else {
-			resultAd.Set("TransferRetryable", false)
+		err := resultAd.Set("TransferSuccess", false)
+		if err != nil {
+			log.Errorf("Failed to set TransferSuccess: %s", err)
 		}
+		errMsg := writeTransferErrorMessage(configErr.Error(), "")
+		err = resultAd.Set("TransferError", errMsg)
+		if err != nil {
+			log.Errorf("Failed to set TransferError: %s", err)
+		}
+		err = resultAd.Set("TransferRetryable", client.ShouldRetry(configErr))
+		if err != nil {
+			log.Errorf("Failed to set TransferRetryable: %s", err)
+		}
+		addDataToClassAd(resultAd, nil, configErr, 1, nil, nil)
 		resultAds = append(resultAds, resultAd)
 
 		// Attempt to write our file and bail
@@ -291,14 +335,14 @@ func stashPluginMain(args []string) {
 	}()
 	defer cancel()
 
-	results := make(chan *classads.ClassAd, 5)
+	results := make(chan *classad.ClassAd, 5)
 
 	egrp.Go(func() error {
 		return runPluginWorker(ctx, upload, workChan, results)
 	})
 
 	success := true
-	var resultAds []*classads.ClassAd
+	var resultAds []*classad.ClassAd
 	done := false
 	for !done {
 		select {
@@ -310,15 +354,18 @@ func stashPluginMain(args []string) {
 				break
 			}
 			// Process results as soon as we get them
-			transferSuccess, err := resultAd.Get("TransferSuccess")
-			if err != nil {
-				log.Errorln("Failed to get TransferSuccess:", err)
-				resultAd.Set("TransferSuccess", false)
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+			if !ok {
+				log.Errorln("Failed to get TransferSuccess: TransferSuccess is not a boolean")
+				err := resultAd.Set("TransferSuccess", false)
+				if err != nil {
+					log.Errorf("Failed to set TransferSuccess: %s", err)
+				}
 				success = false
 				transferSuccess = false
 			}
 			// If we are not uploading and we fail, we want to abort
-			if !upload && !transferSuccess.(bool) {
+			if !upload && !transferSuccess {
 				success = false
 				// Add the final (failed) result to the resultAds
 				resultAds = append(resultAds, resultAd)
@@ -356,7 +403,7 @@ func stashPluginMain(args []string) {
 // This function is used if we get some error requiring us to bail
 // We attempt to write and output file and call an exit(1)
 // In the future if we get more unique exit codes, we can change the passed in exit code
-func writeClassadOutputAndBail(exitCode int, resultAds []*classads.ClassAd) {
+func writeClassadOutputAndBail(exitCode int, resultAds []*classad.ClassAd) {
 	// Attempt to write out outfile:
 	outputFile := os.Stdout
 	if useOutFile {
@@ -387,7 +434,7 @@ func writeClassadOutputAndBail(exitCode int, resultAds []*classads.ClassAd) {
 // runPluginWorker performs the appropriate download or upload functions for the plugin as well as
 // writes the resultAds for each transfer
 // Returns: resultAds and if an error given is retryable
-func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTransfer, results chan<- *classads.ClassAd) (err error) {
+func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTransfer, results chan<- *classad.ClassAd) (err error) {
 	te, err := client.NewTransferEngine(ctx)
 	if err != nil {
 		return
@@ -399,18 +446,11 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 		}
 	}()
 
-	// Check for local cache
-	var caches []*url.URL
-	if nearestCache, ok := os.LookupEnv("NEAREST_CACHE"); ok && nearestCache != "" {
-		caches, err = utils.GetPreferredCaches(nearestCache)
-		if err != nil {
-			return
-		}
-	} else if nearestCache, ok := os.LookupEnv("PELICAN_NEAREST_CACHE"); ok && nearestCache != "" {
-		caches, err = utils.GetPreferredCaches(nearestCache)
-		if err != nil {
-			return
-		}
+	// Get any configured preferred caches, to be passed along to the client
+	// as options.
+	caches, err := getPreferredCaches()
+	if err != nil {
+		return errors.Wrap(err, "unable to determine whether to use any preferred caches")
 	}
 
 	tc, err := te.NewClient(client.WithAcquireToken(false))
@@ -424,6 +464,7 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 	}()
 	defer close(results)
 
+	resultsChan := tc.Results()
 	jobMap := make(map[string]PluginTransfer)
 	var recursive bool
 	var tj *client.TransferJob
@@ -454,12 +495,20 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 			if upload {
 				log.Debugln("Uploading:", transfer.localFile, "to", transfer.url)
 			} else {
-				transfer.localFile = parseDestination(transfer)
+				transfer.localFile, err = parseDestination(transfer)
+				if err != nil {
+					failTransfer(transfer.url.String(), transfer.localFile, results, upload, err)
+					return err
+				}
 				log.Debugln("Downloading:", transfer.url, "to", transfer.localFile)
 			}
 
 			urlCopy := *(pUrl.GetRawUrl())
-			tj, err = tc.NewTransferJob(context.Background(), &urlCopy, transfer.localFile, upload, recursive, client.WithAcquireToken(false), client.WithCaches(caches...))
+			jobCtx := context.Background()
+			if shouldRequestDirectorDecision() {
+				jobCtx = client.WithDirectorDebug(jobCtx)
+			}
+			tj, err = tc.NewTransferJob(jobCtx, &urlCopy, transfer.localFile, upload, recursive, client.WithAcquireToken(false), client.WithCaches(caches...))
 			if err != nil {
 				failTransfer(transfer.url.String(), transfer.localFile, results, upload, err)
 				return errors.Wrap(err, "Failed to create new transfer job")
@@ -470,7 +519,7 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 				failTransfer(transfer.url.String(), transfer.localFile, results, upload, err)
 				return err
 			}
-		case result, ok := <-tc.Results():
+		case result, ok := <-resultsChan:
 			if !ok {
 				log.Debugln("Client has no more results")
 				// Check to be sure we did not have a lookup error
@@ -482,61 +531,108 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 				return
 			}
 			log.Debugln("Got result from transfer client")
-			resultAd := classads.NewClassAd()
-			// Set our DeveloperData:
-			developerData := make(map[string]interface{})
-			developerData["PelicanClientVersion"] = config.GetVersion()
-			developerData["Attempts"] = len(result.Attempts)
-			for _, attempt := range result.Attempts {
-				developerData[fmt.Sprintf("TransferFileBytes%d", attempt.Number)] = attempt.TransferFileBytes
-				developerData[fmt.Sprintf("TimeToFirstByte%d", attempt.Number)] = attempt.TimeToFirstByte.Round(time.Millisecond).Seconds()
-				developerData[fmt.Sprintf("Endpoint%d", attempt.Number)] = attempt.Endpoint
-				developerData[fmt.Sprintf("TransferEndTime%d", attempt.Number)] = attempt.TransferEndTime.Unix()
-				developerData[fmt.Sprintf("ServerVersion%d", attempt.Number)] = attempt.ServerVersion
-				developerData[fmt.Sprintf("TransferTime%d", attempt.Number)] = attempt.TransferTime.Round(time.Millisecond).Seconds()
-				if attempt.CacheAge >= 0 {
-					developerData[fmt.Sprintf("DataAge%d", attempt.Number)] = attempt.CacheAge.Round(time.Millisecond).Seconds()
-				}
-				if attempt.Error != nil {
-					developerData[fmt.Sprintf("TransferError%d", attempt.Number)] = attempt.Error.Error()
-				}
+			resultAd := classad.New()
+
+			// Add comprehensive transfer data to ClassAd
+			addDataToClassAd(resultAd, &result, result.Error, len(result.Attempts), result.ClientChecksums, result.ServerChecksums)
+
+			err := resultAd.Set("TransferStartTime", result.TransferStartTime.Unix())
+			if err != nil {
+				log.Errorf("Failed to set TransferStartTime: %s", err)
 			}
-
-			resultAd.Set("DeveloperData", developerData)
-
-			resultAd.Set("TransferStartTime", result.TransferStartTime.Unix())
-			resultAd.Set("TransferEndTime", time.Now().Unix())
+			err = resultAd.Set("TransferEndTime", time.Now().Unix())
+			if err != nil {
+				log.Errorf("Failed to set TransferEndTime: %s", err)
+			}
 			hostname, _ := os.Hostname()
-			resultAd.Set("TransferLocalMachineName", hostname)
-			resultAd.Set("TransferProtocol", result.Scheme)
+			err = resultAd.Set("TransferLocalMachineName", hostname)
+			if err != nil {
+				log.Errorf("Failed to set TransferLocalMachineName: %s", err)
+			}
+			err = resultAd.Set("TransferProtocol", result.Scheme)
+			if err != nil {
+				log.Errorf("Failed to set TransferProtocol: %s", err)
+			}
 			transfer := jobMap[result.ID()]
-			resultAd.Set("TransferUrl", transfer.url.String())
+			err = resultAd.Set("TransferUrl", transfer.url.String())
+			if err != nil {
+				log.Errorf("Failed to set TransferUrl: %s", err)
+			}
 			if upload {
-				resultAd.Set("TransferType", "upload")
-				resultAd.Set("TransferFileName", path.Base(transfer.localFile))
+				err = resultAd.Set("TransferType", "upload")
+				if err != nil {
+					log.Errorf("Failed to set TransferType: %s", err)
+				}
+				err = resultAd.Set("TransferFileName", path.Base(transfer.localFile))
+				if err != nil {
+					log.Errorf("Failed to set TransferFileName: %s", err)
+				}
 			} else {
-				resultAd.Set("TransferType", "download")
-				resultAd.Set("TransferFileName", path.Base(transfer.url.String()))
+				err = resultAd.Set("TransferType", "download")
+				if err != nil {
+					log.Errorf("Failed to set TransferType: %s", err)
+				}
+				err = resultAd.Set("TransferFileName", path.Base(transfer.url.String()))
+				if err != nil {
+					log.Errorf("Failed to set TransferFileName: %s", err)
+				}
 			}
 			if result.Error == nil {
-				resultAd.Set("TransferSuccess", true)
-				resultAd.Set("TransferFileBytes", result.Attempts[len(result.Attempts)-1].TransferFileBytes)
-				resultAd.Set("TransferTotalBytes", result.Attempts[len(result.Attempts)-1].TransferFileBytes)
+				err = resultAd.Set("TransferSuccess", true)
+				if err != nil {
+					log.Errorf("Failed to set TransferSuccess: %s", err)
+				}
+				err = resultAd.Set("TransferFileBytes", result.Attempts[len(result.Attempts)-1].TransferFileBytes)
+				if err != nil {
+					log.Errorf("Failed to set TransferFileBytes: %s", err)
+				}
+				err = resultAd.Set("TransferTotalBytes", result.Attempts[len(result.Attempts)-1].TransferFileBytes)
+				if err != nil {
+					log.Errorf("Failed to set TransferTotalBytes: %s", err)
+				}
 			} else {
-				resultAd.Set("TransferSuccess", false)
+				err = resultAd.Set("TransferSuccess", false)
+				if err != nil {
+					log.Errorf("Failed to set TransferSuccess: %s", err)
+				}
 				var te *client.TransferErrors
 				errMsgInternal := result.Error.Error()
 				if errors.As(result.Error, &te) {
 					errMsgInternal = te.UserError()
+				} else {
+					// If we have a PelicanError, prefer the wrapped error message to avoid noisy prefixes
+					var pe *error_codes.PelicanError
+					if errors.As(result.Error, &pe) {
+						if innerErr := pe.Unwrap(); innerErr != nil {
+							errMsgInternal = innerErr.Error()
+						} else {
+							errMsgInternal = pe.Error()
+						}
+					}
 				}
 				errMsg := writeTransferErrorMessage(errMsgInternal, transfer.url.String())
-				resultAd.Set("TransferError", errMsg)
-				resultAd.Set("TransferFileBytes", 0)
-				resultAd.Set("TransferTotalBytes", 0)
+				err = resultAd.Set("TransferError", errMsg)
+				if err != nil {
+					log.Errorf("Failed to set TransferError: %s", err)
+				}
+				err = resultAd.Set("TransferFileBytes", 0)
+				if err != nil {
+					log.Errorf("Failed to set TransferFileBytes: %s", err)
+				}
+				err = resultAd.Set("TransferTotalBytes", 0)
+				if err != nil {
+					log.Errorf("Failed to set TransferTotalBytes: %s", err)
+				}
 				if client.ShouldRetry(result.Error) {
-					resultAd.Set("TransferRetryable", true)
+					err = resultAd.Set("TransferRetryable", true)
+					if err != nil {
+						log.Errorf("Failed to set TransferRetryable: %s", err)
+					}
 				} else {
-					resultAd.Set("TransferRetryable", false)
+					err = resultAd.Set("TransferRetryable", false)
+					if err != nil {
+						log.Errorf("Failed to set TransferRetryable: %s", err)
+					}
 				}
 			}
 			results <- resultAd
@@ -546,23 +642,47 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 
 // This function is to be called to populate the result ads for a failed transfer
 // This ensures that the needed classads are populated and sent to the results channel
-func failTransfer(remoteUrl string, localFile string, results chan<- *classads.ClassAd, upload bool, err error) {
-	resultAd := classads.NewClassAd()
-	resultAd.Set("TransferUrl", remoteUrl)
+func failTransfer(remoteUrl string, localFile string, results chan<- *classad.ClassAd, upload bool, err error) {
+	resultAd := classad.New()
+	adErr := resultAd.Set("TransferUrl", remoteUrl)
+	if adErr != nil {
+		log.Errorf("Failed to set TransferUrl: %s", adErr)
+	}
 	if upload {
-		resultAd.Set("TransferType", "upload")
-		resultAd.Set("TransferFileName", path.Base(localFile))
+		adErr = resultAd.Set("TransferType", "upload")
+		if adErr != nil {
+			log.Errorf("Failed to set TransferType: %s", adErr)
+		}
+		adErr = resultAd.Set("TransferFileName", path.Base(localFile))
+		if adErr != nil {
+			log.Errorf("Failed to set TransferFileName: %s", adErr)
+		}
 	} else {
-		resultAd.Set("TransferType", "download")
-		resultAd.Set("TransferFileName", path.Base(remoteUrl))
+		adErr = resultAd.Set("TransferType", "download")
+		if adErr != nil {
+			log.Errorf("Failed to set TransferType: %s", adErr)
+		}
+		adErr = resultAd.Set("TransferFileName", path.Base(remoteUrl))
+		if adErr != nil {
+			log.Errorf("Failed to set TransferFileName: %s", adErr)
+		}
 	}
-	if client.IsRetryable(err) {
-		resultAd.Set("TransferRetryable", true)
-	} else {
-		resultAd.Set("TransferRetryable", false)
+	adErr = resultAd.Set("TransferRetryable", client.IsRetryable(err))
+	if adErr != nil {
+		log.Errorf("Failed to set TransferRetryable: %s", adErr)
 	}
-	resultAd.Set("TransferSuccess", false)
-	resultAd.Set("TransferError", err.Error())
+	adErr = resultAd.Set("TransferSuccess", false)
+	if adErr != nil {
+		log.Errorf("Failed to set TransferSuccess: %s", adErr)
+	}
+	adErr = resultAd.Set("TransferError", err.Error())
+	if adErr != nil {
+		log.Errorf("Failed to set TransferError: %s", adErr)
+	}
+
+	// Add DeveloperData and TransferErrorData for early failures (e.g., director lookup failures)
+	// This ensures errors can be properly classified even when they occur before transfer attempts
+	addDataToClassAd(resultAd, nil, err, 1, nil, nil)
 
 	results <- resultAd
 }
@@ -570,7 +690,9 @@ func failTransfer(remoteUrl string, localFile string, results chan<- *classads.C
 // Gets the absolute path for the local destination. This is important
 // especially for downloaded directories so that the downloaded files end up
 // in the directory specified for download.
-func parseDestination(transfer PluginTransfer) (parsedDest string) {
+// Errors when the destination is a directory and the source URL has no usable
+// base name (e.g. it ends in "/.."), which would land outside the sandbox.
+func parseDestination(transfer PluginTransfer) (parsedDest string, err error) {
 	// get absolute path
 	destPath, _ := filepath.Abs(transfer.localFile)
 
@@ -582,42 +704,48 @@ func parseDestination(transfer PluginTransfer) (parsedDest string) {
 	}
 
 	// Check if path exists or if its in a folder
-	if destStat, err := os.Stat(destPath); os.IsNotExist(err) {
-		return destPath
+	if destStat, statErr := os.Stat(destPath); os.IsNotExist(statErr) {
+		return destPath, nil
 	} else if destStat.IsDir() && !isPack {
 		// If we are a directory, add the source filename to the destination dir
-		sourceFilename := path.Base(transfer.url.Path)
+		sourceFilename, err := client.RemoteObjectBaseName(transfer.url.Path)
+		if err != nil {
+			return "", err
+		}
 		parsedDest = path.Join(destPath, sourceFilename)
-		return parsedDest
+		return parsedDest, nil
 	}
 
-	return destPath
+	return destPath, nil
 }
 
 // WriteOutfile takes in the result ads from the job and the file to be outputted, it returns a boolean indicating:
 // true: all result ads indicate transfer success
 // false: at least one result ad has failed
 // As well as a boolean letting us know if errors are retryable
-func writeOutfile(err error, resultAds []*classads.ClassAd, outputFile *os.File) (success bool, retryable bool, writeErr error) {
+func writeOutfile(err error, resultAds []*classad.ClassAd, outputFile *os.File) (success bool, retryable bool, writeErr error) {
 
 	if err != nil {
 		alreadyFailed := false
 		for _, ad := range resultAds {
-			succeeded, getErr := ad.Get("TransferSuccess")
-			if getErr != nil || !(succeeded.(bool)) {
+			succeeded, ok := classad.GetAs[bool](ad, "TransferSuccess")
+			if !ok || !succeeded {
 				alreadyFailed = true
 				break
 			}
 		}
 		if !alreadyFailed {
-			resultAd := classads.NewClassAd()
-			resultAd.Set("TransferSuccess", false)
-			resultAd.Set("TransferError", err.Error())
-			if client.ShouldRetry(err) {
-				resultAd.Set("TransferRetryable", true)
-			} else {
-				resultAd.Set("TransferRetryable", false)
+			resultAd := classad.New()
+			if adErr := resultAd.Set("TransferSuccess", false); adErr != nil {
+				log.Errorf("Failed to set TransferSuccess: %s", adErr)
 			}
+			if adErr := resultAd.Set("TransferError", err.Error()); adErr != nil {
+				log.Errorf("Failed to set TransferError: %s", adErr)
+			}
+			if adErr := resultAd.Set("TransferRetryable", client.ShouldRetry(err)); adErr != nil {
+				log.Errorf("Failed to set TransferRetryable: %s", adErr)
+			}
+			addDataToClassAd(resultAd, nil, err, 1, nil, nil)
 			resultAds = append(resultAds, resultAd)
 		}
 	}
@@ -627,33 +755,35 @@ func writeOutfile(err error, resultAds []*classads.ClassAd, outputFile *os.File)
 		// Condor expects the plugin to always return a TransferUrl and TransferFileName. Therefore,
 		// we should populate them even if they are empty. If empty, the url/filename is most likely
 		// included in the error stack already or it is not relevant to the error
-		if url, _ := resultAd.Get("TransferUrl"); url == nil {
+		if url, ok := classad.GetAs[string](resultAd, "TransferUrl"); !ok || url == "" {
 			log.Debugln("No URL found in result ad")
-			resultAd.Set("TransferUrl", "")
+			adErr := resultAd.Set("TransferUrl", "")
+			if adErr != nil {
+				log.Errorf("Failed to set TransferUrl: %s", adErr)
+			}
 		}
-		if fileName, _ := resultAd.Get("TransferFileName"); fileName == nil {
+		if fileName, ok := classad.GetAs[string](resultAd, "TransferFileName"); !ok || fileName == "" {
 			log.Debugln("No TransferFileName found in result ad")
-			resultAd.Set("TransferFileName", "")
+			adErr := resultAd.Set("TransferFileName", "")
+			if adErr != nil {
+				log.Errorf("Failed to set TransferFileName: %s", adErr)
+			}
 		}
 
-		_, err = outputFile.WriteString(resultAd.String() + "\n")
-		if err != nil {
-			return false, false, errors.Wrap(err, "failed to write to outfile")
+		_, adErr := outputFile.WriteString(resultAd.String() + "\n")
+		if adErr != nil {
+			return false, false, errors.Wrap(adErr, "failed to write to outfile")
 		}
-		transferSuccess, err := resultAd.Get("TransferSuccess")
-		if err != nil {
-			log.Errorln("Failed to get TransferSuccess:", err)
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		if !ok || !transferSuccess {
 			success = false
-		}
-		success = success && transferSuccess.(bool)
-		// If we do not get a success, check if it is retryable
-		if !success {
-			retryableTransfer, err := resultAd.Get("TransferRetryable")
-			if err != nil {
-				log.Errorln("Failed to see if ad is retryable", err)
-			}
-			if retryableTransfer != nil {
-				retryable = retryableTransfer.(bool)
+			// If we do not get a success, check if it is retryable
+			retryableTransfer, ok := classad.GetAs[bool](resultAd, "TransferRetryable")
+			if !ok {
+				log.Errorln("Failed to get TransferRetryable: TransferRetryable is not a boolean")
+				retryable = false
+			} else {
+				retryable = retryableTransfer
 			}
 		}
 	}
@@ -681,45 +811,29 @@ func writeOutfile(err error, resultAds []*classads.ClassAd, outputFile *os.File)
 // readMultiTransfers reads the transfers from a Reader, such as stdin
 func readMultiTransfers(stdin bufio.Reader) (transfers []PluginTransfer, err error) {
 	// Check stdin for a list of transfers
-	ads, err := classads.ReadClassAd(&stdin)
-	if err != nil {
-		return nil, err
-	}
-	if ads == nil {
-		return nil, errors.New("No transfers found")
-	}
-	for _, ad := range ads {
-		adUrlStr, err := ad.Get("Url")
-		if err != nil {
+	adsIter := classad.All(&stdin)
+	for ad := range adsIter {
+		adUrlStr, ok := ad.EvaluateAttrString("Url")
+		if !ok || adUrlStr == "" {
 			// If we don't find a URL, we are assuming it is a classad used for other purposes
 			// so keep searching for URL
 			log.Debugln("Url attribute not set for transfer, skipping...")
 			continue
 		}
 
-		if adUrlStr == nil {
-			log.Debugln("Url attribute not set for transfer, skipping...")
-			continue
-		}
-
-		adUrl, err := url.Parse(adUrlStr.(string))
+		adUrl, err := url.Parse(adUrlStr)
 		if err != nil {
 			return nil, err
 		}
 
-		destination, err := ad.Get("LocalFileName")
-		if err != nil {
+		destination, ok := ad.EvaluateAttrString("LocalFileName")
+		if !ok || destination == "" {
 			// If we don't find a local filename, we are assuming it is a classad used for other purposes
 			// so keep searching for local filename
 			log.Debugln("LocalFileName attribute not set for transfer, skipping...")
 			continue
 		}
-
-		if destination == nil {
-			log.Debugln("LocalFileName attribute not set for transfer, skipping...")
-			continue
-		}
-		transfers = append(transfers, PluginTransfer{url: adUrl, localFile: destination.(string)})
+		transfers = append(transfers, PluginTransfer{url: adUrl, localFile: destination})
 	}
 	if len(transfers) == 0 {
 		return nil, errors.New("No transfers found in infile")
@@ -735,7 +849,7 @@ func writeTransferErrorMessage(currentError string, transferUrl string) (errMsg 
 
 	errMsg += currentError
 	if tUrl, err := url.Parse(transferUrl); transferUrl != "" && err == nil {
-		prefix = tUrl.Scheme + "://" + tUrl.Host
+		prefix := tUrl.Scheme + "://" + tUrl.Host
 		urlRemainder := strings.TrimPrefix(transferUrl, prefix)
 		errMsg = strings.ReplaceAll(errMsg, urlRemainder, "(...Path...)")
 	}
@@ -745,9 +859,12 @@ func writeTransferErrorMessage(currentError string, transferUrl string) (errMsg 
 
 	errMsg += (" (Version: " + config.GetVersion())
 
-	siteName := parseMachineAd()
+	siteName, hostName := parseMachineAd()
 	if siteName != "" {
-		errMsg += "; Site: " + siteName + ")"
+		errMsg += "; Site: " + siteName
+	}
+	if hostName != "" {
+		errMsg += "; Hostname: " + hostName + ")"
 	} else {
 		errMsg += ")"
 	}
@@ -755,15 +872,348 @@ func writeTransferErrorMessage(currentError string, transferUrl string) (errMsg 
 	return
 }
 
-// This function parses the machine ad present with a condor job to get the site name.
+// createTransferError creates a transfer error map with developer data
+func createTransferError(err error) (transferError *classad.ClassAd) {
+	transferError = classad.New()
+	developerData := classad.New()
+
+	isRetryable := client.IsRetryable(err)
+
+	// A cache throttle (HTTP 429) carries a machine-parseable reason and a
+	// Retry-After hint. The plugin protocol has no retry-delay field and the
+	// plugin must never sleep (HTCondor is timing it), so surface both in
+	// DeveloperData for external retriers and operators reading the job ad.
+	var throttled *client.CacheThrottleError
+	if errors.As(err, &throttled) {
+		if throttled.RetryAfter > 0 {
+			// Round up: a sub-second hint would truncate to 0, which reads as
+			// "no hint given" rather than "retry almost immediately".
+			secs := int64((throttled.RetryAfter + time.Second - 1) / time.Second)
+			if adErr := developerData.Set("RetryAfterSeconds", secs); adErr != nil {
+				log.Errorf("Failed to set RetryAfterSeconds: %s", adErr)
+			}
+		}
+		if throttled.Reason != "" {
+			if adErr := developerData.Set("ThrottleReason", throttled.Reason); adErr != nil {
+				log.Errorf("Failed to set ThrottleReason: %s", adErr)
+			}
+		}
+	}
+
+	var pe *error_codes.PelicanError
+	if errors.As(err, &pe) {
+		err := developerData.Set("PelicanErrorCode", int64(pe.Code()))
+		if err != nil {
+			log.Errorf("Failed to set PelicanErrorCode: %s", err)
+		}
+		err = developerData.Set("Retryable", isRetryable)
+		if err != nil {
+			log.Errorf("Failed to set Retryable: %s", err)
+		}
+		err = developerData.Set("ErrorType", pe.ErrorType())
+		if err != nil {
+			log.Errorf("Failed to set ErrorType: %s", err)
+		}
+
+		// Use the wrapped error's message if available, otherwise use the PelicanError's full error message
+		if innerErr := pe.Unwrap(); innerErr != nil {
+			err = developerData.Set("ErrorMessage", innerErr.Error())
+			if err != nil {
+				log.Errorf("Failed to set ErrorMessage: %s", err)
+			}
+		} else {
+			err = developerData.Set("ErrorMessage", pe.Error())
+			if err != nil {
+				log.Errorf("Failed to set ErrorMessage: %s", err)
+			}
+		}
+
+		// Extract the high-level error category (first part before the dot)
+		errorType := pe.ErrorType()
+		if idx := strings.Index(errorType, "."); idx > 0 {
+			err := transferError.Set("ErrorType", errorType[:idx])
+			if err != nil {
+				log.Errorf("Failed to set ErrorType: %s", err)
+			}
+		} else {
+			err := transferError.Set("ErrorType", errorType)
+			if err != nil {
+				log.Errorf("Failed to set ErrorType: %s", err)
+			}
+		}
+	} else {
+		// Fallback for errors that aren't wrapped in PelicanError
+		err = developerData.Set("PelicanErrorCode", 0)
+		if err != nil {
+			log.Errorf("Failed to set PelicanErrorCode: %s", err)
+		}
+		if err != nil {
+			log.Errorf("Failed to set PelicanErrorCode: %s", err)
+		}
+		err = developerData.Set("ErrorType", "Unprocessed")
+		if err != nil {
+			log.Errorf("Failed to set ErrorType: %s", err)
+		}
+		err = developerData.Set("Retryable", isRetryable)
+		if err != nil {
+			log.Errorf("Failed to set Retryable: %s", err)
+		}
+		err = developerData.Set("ErrorMessage", "Unprocessed error type")
+		if err != nil {
+			log.Errorf("Failed to set ErrorMessage: %s", err)
+		}
+		err = transferError.Set("ErrorType", "Unprocessed")
+		if err != nil {
+			log.Errorf("Failed to set ErrorType: %s", err)
+		}
+	}
+	err = transferError.Set("DeveloperData", developerData)
+	if err != nil {
+		log.Errorf("Failed to set DeveloperData: %s", err)
+	}
+	return transferError
+}
+
+// addDataToClassAd is a helper function that adds DeveloperData and TransferErrorData to a ClassAd
+func addDataToClassAd(resultAd *classad.ClassAd, result *client.TransferResults, err error, attempts int, clientChecksums, serverChecksums []client.ChecksumInfo) {
+	developerData := classad.New()
+	var transferErrorData []*classad.ClassAd
+
+	// Add duplicate fields into DeveloperData for backward compatibility
+	adErr := developerData.Set("PelicanClientVersion", config.GetVersion())
+	if adErr != nil {
+		log.Errorf("Failed to set PelicanClientVersion: %s", adErr)
+	}
+	adErr = developerData.Set("Attempts", attempts)
+	if adErr != nil {
+		log.Errorf("Failed to set Attempts: %s", adErr)
+	}
+
+	// Handle per-attempt data if we have transfer results
+	if result != nil {
+		for _, attempt := range result.Attempts {
+			adErr := developerData.Set(fmt.Sprintf("TransferFileBytes%d", attempt.Number), int64(attempt.TransferFileBytes))
+			if adErr != nil {
+				log.Errorf("Failed to set TransferFileBytes%d: %s", attempt.Number, adErr)
+			}
+			adErr = developerData.Set(fmt.Sprintf("TimeToFirstByte%d", attempt.Number), attempt.TimeToFirstByte.Round(time.Millisecond).Seconds())
+			if adErr != nil {
+				log.Errorf("Failed to set TimeToFirstByte%d: %s", attempt.Number, adErr)
+			}
+			adErr = developerData.Set(fmt.Sprintf("Endpoint%d", attempt.Number), attempt.Endpoint)
+			if adErr != nil {
+				log.Errorf("Failed to set Endpoint%d: %s", attempt.Number, adErr)
+			}
+			adErr = developerData.Set(fmt.Sprintf("TransferEndTime%d", attempt.Number), attempt.TransferEndTime.Unix())
+			if adErr != nil {
+				log.Errorf("Failed to set TransferEndTime%d: %s", attempt.Number, adErr)
+			}
+			adErr = developerData.Set(fmt.Sprintf("ServerVersion%d", attempt.Number), attempt.ServerVersion)
+			if adErr != nil {
+				log.Errorf("Failed to set ServerVersion%d: %s", attempt.Number, adErr)
+			}
+			adErr = developerData.Set(fmt.Sprintf("TransferTime%d", attempt.Number), attempt.TransferTime.Round(time.Millisecond).Seconds())
+			if adErr != nil {
+				log.Errorf("Failed to set TransferTime%d: %s", attempt.Number, adErr)
+			}
+			if attempt.CacheAge >= 0 {
+				adErr = developerData.Set(fmt.Sprintf("DataAge%d", attempt.Number), attempt.CacheAge.Round(time.Millisecond).Seconds())
+				if adErr != nil {
+					log.Errorf("Failed to set DataAge%d: %s", attempt.Number, adErr)
+				}
+				// CacheHit is true if CacheAge > 0 (data was already in cache), false if CacheAge == 0 (cache miss)
+				adErr = developerData.Set(fmt.Sprintf("CacheHit%d", attempt.Number), attempt.CacheAge > 0)
+				if adErr != nil {
+					log.Errorf("Failed to set CacheHit%d: %s", attempt.Number, adErr)
+				}
+			}
+			if attempt.Error != nil {
+				adErr := developerData.Set(fmt.Sprintf("TransferError%d", attempt.Number), attempt.Error.Error())
+				if adErr != nil {
+					log.Errorf("Failed to set TransferError%d: %s", attempt.Number, adErr)
+				}
+				adErr = developerData.Set(fmt.Sprintf("IsRetryable%d", attempt.Number), client.IsRetryable(attempt.Error))
+				if adErr != nil {
+					log.Errorf("Failed to set IsRetryable%d: %s", attempt.Number, adErr)
+				}
+				transferError := createTransferError(attempt.Error)
+				transferErrorData = append(transferErrorData, transferError)
+			}
+		}
+	}
+
+	// Handle early failures (simple error case or transfer results with no attempts)
+	if err != nil && ((attempts == 1 && result == nil) || (result != nil && len(result.Attempts) == 0)) {
+		adErr = developerData.Set("TransferError1", err.Error())
+		if adErr != nil {
+			log.Errorf("Failed to set TransferError1: %s", adErr)
+		}
+		adErr = developerData.Set("IsRetryable1", client.IsRetryable(err))
+		if adErr != nil {
+			log.Errorf("Failed to set IsRetryable1: %s", adErr)
+		}
+		transferError := createTransferError(err)
+		transferErrorData = append(transferErrorData, transferError)
+	}
+
+	// Handle result-level (post-transfer) errors that aren't attached to any individual
+	// attempt, e.g. a checksum mismatch: the download itself succeeded, so the error lives
+	// only on result.Error and neither the per-attempt loop nor the early-failure block
+	// above captured it. Without this, such a result would be reported as
+	// TransferSuccess=false with no ErrorType/PelicanErrorCode.
+	//
+	// The discriminator is whether the download succeeded, not whether transferErrorData is
+	// empty. On a failed download the client sets result.Error to the aggregate of the
+	// per-attempt errors we already recorded above, so re-adding it would double-count. On a
+	// successful download the client clears result.Error and only re-sets it from
+	// post-transfer verification, so it's a genuinely uncaptured result-level error. A
+	// successful download always ends on a passing attempt (the loop breaks on success),
+	// hence a nil Error on the last attempt. This also covers the failover case (an early
+	// attempt fails, a later one succeeds, then the checksum fails) that a len==0 guard
+	// would miss, leaving the fatal error unclassified while a recovered attempt's error
+	// stood in for it.
+	lastAttemptSucceeded := result != nil && len(result.Attempts) > 0 &&
+		result.Attempts[len(result.Attempts)-1].Error == nil
+	if result != nil && result.Error != nil && lastAttemptSucceeded {
+		adErr = developerData.Set("TransferError1", result.Error.Error())
+		if adErr != nil {
+			log.Errorf("Failed to set TransferError1: %s", adErr)
+		}
+		adErr = developerData.Set("IsRetryable1", client.IsRetryable(result.Error))
+		if adErr != nil {
+			log.Errorf("Failed to set IsRetryable1: %s", adErr)
+		}
+		transferError := createTransferError(result.Error)
+		transferErrorData = append(transferErrorData, transferError)
+	}
+
+	// Add checksum information if provided
+	if len(clientChecksums) > 0 {
+		clientChecksumsData := classad.New()
+		for _, checksum := range clientChecksums {
+			adErr = clientChecksumsData.Set(client.HttpDigestFromChecksum(checksum.Algorithm), hex.EncodeToString(checksum.Value))
+			if adErr != nil {
+				log.Errorf("Failed to set ClientChecksums: %s", adErr)
+			}
+		}
+		adErr = developerData.Set("ClientChecksums", clientChecksumsData)
+		if adErr != nil {
+			log.Errorf("Failed to set ClientChecksums: %s", adErr)
+		}
+	}
+	if len(serverChecksums) > 0 {
+		serverChecksumsData := classad.New()
+		for _, checksum := range serverChecksums {
+			adErr = serverChecksumsData.Set(client.HttpDigestFromChecksum(checksum.Algorithm), hex.EncodeToString(checksum.Value))
+			if adErr != nil {
+				log.Errorf("Failed to set ServerChecksums: %s", adErr)
+			}
+		}
+		adErr = developerData.Set("ServerChecksums", serverChecksumsData)
+		if adErr != nil {
+			log.Errorf("Failed to set ServerChecksums: %s", adErr)
+		}
+	}
+
+	if result != nil && result.DirectorDecision != nil {
+		adErr = developerData.Set("DirectorDecision", redirectInfoToClassAd(result.DirectorDecision))
+		if adErr != nil {
+			log.Errorf("Failed to set DirectorDecision: %s", adErr)
+		}
+	}
+
+	adErr = resultAd.Set("DeveloperData", developerData)
+	if adErr != nil {
+		log.Errorf("Failed to set DeveloperData: %s", adErr)
+	}
+	if len(transferErrorData) > 0 {
+		adErr = resultAd.Set("TransferErrorData", transferErrorData)
+		if adErr != nil {
+			log.Errorf("Failed to set TransferErrorData: %s", adErr)
+		}
+	}
+}
+
+// redirectInfoToClassAd converts a RedirectInfo into a ClassAd.  The
+// ServersInfo map is represented as a list of ClassAds (each carrying a
+// ServerUrl attribute) because the map keys are URLs which are not valid
+// ClassAd attribute names.
+func redirectInfoToClassAd(ri *server_structs.RedirectInfo) *classad.ClassAd {
+	ad := classad.New()
+	err := ad.Set("DirectorSortMethod", ri.DirectorSortMethod)
+	if err != nil {
+		return nil
+	}
+
+	clientAd := classad.New()
+	err = clientAd.Set("IpAddr", ri.ClientInfo.IpAddr)
+	if err != nil {
+		return nil
+	}
+	err = clientAd.Set("Lat", ri.ClientInfo.Coordinate.Lat)
+	if err != nil {
+		return nil
+	}
+	err = clientAd.Set("Long", ri.ClientInfo.Coordinate.Long)
+	if err != nil {
+		return nil
+	}
+	err = ad.Set("ClientInfo", clientAd)
+	if err != nil {
+		return nil
+	}
+
+	serverAds := make([]*classad.ClassAd, 0, len(ri.ServersInfo))
+	for url, info := range ri.ServersInfo {
+		sAd := classad.New()
+		err = sAd.Set("ServerUrl", url)
+		if err != nil {
+			return nil
+		}
+		err = sAd.Set("Lat", info.Coordinate.Lat)
+		if err != nil {
+			return nil
+		}
+		err = sAd.Set("Long", info.Coordinate.Long)
+		if err != nil {
+			return nil
+		}
+		err = sAd.Set("DistanceWeight", info.RedirectWeights.DistanceWeight)
+		if err != nil {
+			return nil
+		}
+		err = sAd.Set("IoLoadWeight", info.RedirectWeights.IOLoadWeight)
+		if err != nil {
+			return nil
+		}
+		err = sAd.Set("StatusWeight", info.RedirectWeights.StatusWeight)
+		if err != nil {
+			return nil
+		}
+		err = sAd.Set("AvailabilityWeight", info.RedirectWeights.AvailabilityWeight)
+		if err != nil {
+			return nil
+		}
+		serverAds = append(serverAds, sAd)
+	}
+	err = ad.Set("ServersInfo", serverAds)
+	if err != nil {
+		return nil
+	}
+
+	return ad
+}
+
+// This function parses the machine ad present with a condor job to get the site name and the physical hostname if run
+// on a K8S setup.
 // Only really needed on the ospool, otherwise this will return ""
-func parseMachineAd() string {
+func parseMachineAd() (string, string) {
 	var filename string
 	//Parse the .job.ad file for the Owner (username) and ProjectName of the callee.
 	if _, err := os.Stat(".machine.ad"); err == nil {
 		filename = ".machine.ad"
 	} else {
-		return ""
+		return "", ""
 	}
 
 	// https://stackoverflow.com/questions/28574609/how-to-apply-regexp-to-content-in-file-go
@@ -771,7 +1221,7 @@ func parseMachineAd() string {
 	b, err := os.ReadFile(filename)
 	if err != nil {
 		log.Warningln("Can not read .machine.ad file", err)
-		return ""
+		return "", ""
 	}
 
 	// Get all matches from file
@@ -781,6 +1231,7 @@ func parseMachineAd() string {
 		log.Fatal(e)
 	}
 
+	siteMatchValue := ""
 	matches := classadRegex.FindAll(b, -1)
 	for _, match := range matches {
 		matchString := strings.TrimSpace(string(match))
@@ -789,11 +1240,32 @@ func parseMachineAd() string {
 			matchParts := strings.Split(strings.TrimSpace(matchString), "=")
 
 			if len(matchParts) == 2 { // just confirm we get 2 parts of the string
-				matchValue := strings.TrimSpace(matchParts[1])
-				matchValue = strings.Trim(matchValue, "\"") //trim any "" around the match if present
-				return matchValue
+				siteMatchValue = strings.TrimSpace(matchParts[1])
+				siteMatchValue = strings.Trim(siteMatchValue, "\"") //trim any "" around the match if present
+				break
 			}
 		}
 	}
-	return ""
+
+	classadRegex, e = regexp.Compile(`^*\s*(K8SPhysicalHostName)\s=\s"(.*)"`)
+	if e != nil {
+		log.Fatal(e)
+	}
+
+	hostMatchValue := ""
+	matches = classadRegex.FindAll(b, -1)
+	for _, match := range matches {
+		matchString := strings.TrimSpace(string(match))
+
+		if strings.HasPrefix(matchString, "K8SPhysicalHostName") {
+			matchParts := strings.Split(strings.TrimSpace(matchString), "=")
+
+			if len(matchParts) == 2 { // just confirm we get 2 parts of the string
+				hostMatchValue = strings.TrimSpace(matchParts[1])
+				hostMatchValue = strings.Trim(hostMatchValue, "\"") //trim any "" around the match if present
+				break
+			}
+		}
+	}
+	return siteMatchValue, hostMatchValue
 }

@@ -1,75 +1,49 @@
-# Origin UI
+# Pelican Frontend
 
 This ui is generated with Next.js.
 
 ## Development
 
-### Local
+### Setup
 
-In production builds the website is compiled and included with the code. This step
-takes a couple minutes and is not well suited for development. Since the website
-sits on top of the api the best way to develop just the website is to run the api
-and the website separately and then use nginx to make them come from the same host
-as they would in production.
+To quickly develop the Pelican frontend you can run the Pelican backend and NextJS frontend separately, as well as set up a proxy to serve them both from the same host.
 
-#### To run the api:
+**Remember to replace the volume with the binary location in the `docker-compose.yml` file to your local pelican binary.**
 
 ```shell
-# From repo root
-make pelican-build
-docker run --rm -it -p 8444:8444 -w /app -v $PWD/dist/pelican_linux_arm64/:/app -v $PWD/local/:/etc/pelican/ hub.opensciencegrid.org/pelican_platform/pelican-dev:latest-itb ./pelican serve --module director,registry,origin,cache
+docker compose run pelican-builder
+docker compose up pelican-server pelican-api-proxy
 ```
+
+If you would like to proxy the prometheus requests to another service you can do so by filling out `./dev/env.template` and placing it as `./dev/env.local`.
+
+`./dev/env.local`
 
 ```shell
-# Inside the container
-cp pelican osdf
-./osdf origin serve -f https://osg-htc.org -v /tmp/stash/:/test
+API_URL=https://origin.test.org
+API_PASSWORD=password
 ```
 
-##### To run all the websites
+### Running the Frontend
+
+To run the frontend install the dependencies and run the development server.
 
 ```shell
-./pelican serve --module director,registry,origin,cache
+pnpm install
+pnpm run dev
 ```
 
-#### To run the website and the reverse proxy:
+### Package manager
 
-First build the proxy so that you can point api requests to a instance of Pelican.
+This project uses [pnpm](https://pnpm.io/). The required version is pinned by the `packageManager` field in `package.json`, and pnpm installs the matching version automatically, so any recent pnpm 11 is enough to get started:
 
 ```shell
-docker build -t pelican-api-proxy -f dev/image/Dockerfile dev/image
+npm install -g pnpm
 ```
 
-Then run the following command to start the website and the proxy.
+Use `pnpm install --frozen-lockfile` (the equivalent of `npm ci`) when you want an install that fails rather than silently updating `pnpm-lock.yaml`. That is what CI runs.
 
-```shell
-docker restart pelican-dev-proxy
-docker run --name pelican-dev-proxy -it -p 8443:8443 -d pelican-api-proxy
-```
+Two things to know about the settings in `pnpm-workspace.yaml`:
 
-If you would like to proxy the prometheus requests to another service you can do so by filling out .env.template
-and placing it as .env.local. Then run the docker statement like so to add those variables to the container.
-
-```shell
-docker run --name pelican-dev-proxy -it -p 8443:8443 --env-file dev/.env.local -d pelican-api-proxy
-```
-
-First make sure that the ports are correct in `dev/nginx.conf` so that they point to
-the website and the api as expected. Then run the following command.
-
-```shell
-
-npm run dev
-```
-
-### Docker
-
-```shell
-docker build -t origin-ui .
-```
-
-```shell
-docker run -it -p 3000:3000 -v $(pwd):/webapp origin-ui npm run dev
-```
-
-You can also run if you have node installed locally via `npm install && npm run dev`.
+- **New releases are held for a week** (`minimumReleaseAge`) so that a compromised package has time to be caught and unpublished before we would install it. A brand-new upstream release will not resolve until it is 7 days old. Our own `@pelicanplatform/*` packages are exempt.
+- **Dependency build scripts do not run.** Every package that wants to run one is listed under `allowBuilds` as `false`, because we rely on the prebuilt native binaries those packages ship. If you add a dependency with an install script, `pnpm install` will fail with `ERR_PNPM_IGNORED_BUILDS` until you add it there — that failure is intentional, so a new install script gets reviewed.

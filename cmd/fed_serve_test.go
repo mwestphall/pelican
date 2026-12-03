@@ -1,8 +1,8 @@
-//go:build !windows
+//go:build server && !windows
 
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -30,11 +30,11 @@ import (
 	"testing"
 
 	log "github.com/sirupsen/logrus"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/director"
 	"github.com/pelicanplatform/pelican/launchers"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -43,9 +43,12 @@ import (
 )
 
 func TestFedServePosixOrigin(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	defer func() { require.NoError(t, egrp.Wait()) }()
 	defer cancel()
+	defer director.ResetState()
 
 	server_utils.ResetTestState()
 
@@ -57,7 +60,9 @@ func TestFedServePosixOrigin(t *testing.T) {
 	modules.Set(server_structs.RegistryType)
 
 	// Create our own temp directory (for some reason t.TempDir() does not play well with xrootd)
-	tmpPathPattern := "XRootD-Test_Origin*"
+	// Note: on Mac OS X, this runs extremely close to the path limits as the admin path has a
+	// Unix socket in it.  Shortening as much as possible.
+	tmpPathPattern := "XrdOrigin*"
 	tmpPath, err := os.MkdirTemp("", tmpPathPattern)
 	require.NoError(t, err)
 
@@ -66,8 +71,10 @@ func TestFedServePosixOrigin(t *testing.T) {
 	err = os.Chmod(tmpPath, permissions)
 	require.NoError(t, err)
 
-	viper.Set("ConfigDir", tmpPath)
-	viper.Set("Origin.RunLocation", filepath.Join(tmpPath, "xrootd"))
+	require.NoError(t, param.ConfigBase.Set(tmpPath))
+	// Set RuntimeDir to avoid race conditions with parallel tests using shared /run/pelican
+	require.NoError(t, param.RuntimeDir.Set(tmpPath))
+	require.NoError(t, param.Origin_RunLocation.Set(filepath.Join(tmpPath, "xrd")))
 	t.Cleanup(func() {
 		if err := os.RemoveAll(tmpPath); err != nil {
 			t.Fatal("Failed to clean up temp path")
@@ -75,25 +82,33 @@ func TestFedServePosixOrigin(t *testing.T) {
 	})
 
 	// Increase the log level; otherwise, its difficult to debug failures
-	viper.Set("Logging.Level", "Debug")
-	config.InitConfig()
+	require.NoError(t, param.Logging_Level.Set("Debug"))
 
-	viper.Set("Origin.StoragePrefix", t.TempDir())
-	viper.Set("Origin.FederationPrefix", "/test")
-	viper.Set("Origin.StorageType", "posix")
-	viper.Set("Origin.Port", 0)
-	viper.Set("Server.WebPort", 0)
+	require.NoError(t, param.Origin_StoragePrefix.Set(test_utils.GetTmpStoragePrefixDir(t)))
+	require.NoError(t, param.Origin_FederationPrefix.Set("/test"))
+	require.NoError(t, param.Origin_StorageType.Set("posix"))
+	require.NoError(t, param.Origin_Port.Set(0))
+	require.NoError(t, param.Server_WebPort.Set(0))
 
 	// Disable functionality we're not using (and is difficult to make work on Mac)
-	viper.Set("Origin.EnableCmsd", false)
-	viper.Set("Origin.EnableMacaroons", false)
-	viper.Set("Origin.EnableVoms", false)
-	viper.Set("TLSSkipVerify", true)
-	viper.Set("Server.EnableUI", false)
-	viper.Set("Registry.DbLocation", filepath.Join(t.TempDir(), "ns-registry.sqlite"))
-	viper.Set("Registry.RequireOriginApproval", false)
-	viper.Set("Registry.RequireCacheApproval", false)
-	viper.Set("Director.DbLocation", filepath.Join(t.TempDir(), "director.sqlite"))
+	require.NoError(t, param.Origin_EnableCmsd.Set(false))
+	require.NoError(t, param.Origin_EnableMacaroons.Set(false))
+	require.NoError(t, param.Origin_EnableVoms.Set(false))
+	require.NoError(t, param.TLSSkipVerify.Set(true))
+	require.NoError(t, param.Server_EnableUI.Set(false))
+	require.NoError(t, param.Server_DbLocation.Set(filepath.Join(t.TempDir(), "ns-registry.sqlite")))
+	require.NoError(t, param.Registry_RequireOriginApproval.Set(false))
+	require.NoError(t, param.Registry_RequireCacheApproval.Set(false))
+	require.NoError(t, param.Director_DbLocation.Set(filepath.Join(t.TempDir(), "director.sqlite")))
+	require.NoError(t, param.Origin_DbLocation.Set(filepath.Join(t.TempDir(), "origin.sqlite")))
+	require.NoError(t, param.Cache_DbLocation.Set(filepath.Join(t.TempDir(), "cache.sqlite")))
+	// Set up OIDC client configuration for registry OAuth functionality
+	oidcClientIDFile := filepath.Join(tmpPath, "oidc-client-id")
+	oidcClientSecretFile := filepath.Join(tmpPath, "oidc-client-secret")
+	require.NoError(t, os.WriteFile(oidcClientIDFile, []byte("test-client-id"), 0644))
+	require.NoError(t, os.WriteFile(oidcClientSecretFile, []byte("test-client-secret"), 0644))
+	require.NoError(t, param.OIDC_ClientIDFile.Set(oidcClientIDFile))
+	require.NoError(t, param.OIDC_ClientSecretFile.Set(oidcClientSecretFile))
 
 	defer cancel()
 

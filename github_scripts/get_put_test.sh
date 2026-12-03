@@ -1,6 +1,6 @@
 #!/bin/bash -xe
 #
-# Copyright (C) 2024, University of Nebraska-Lincoln
+# Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you
 # may not use this file except in compliance with the License.  You may
@@ -15,146 +15,94 @@
 # limitations under the License.
 #
 
-# This tests the functionality of `pelican object get` and `pelican object put` with the
-# "federation in a box"
+# This tests "pelican object put" and "pelican object get" against a
+# federation in a box (director + registry + origin).
+#
+# The test keeps to a temporary directory of its own, which it removes on
+# exit, and its servers listen on ports that the OS picks, so that it can
+# run alongside other tests.
 
-set -e
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
 
-mkdir -p get_put_tmp/config
-chmod 777 get_put_tmp/config
+# shellcheck source=github_scripts/e2e_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/e2e_common.sh"
 
-mkdir -p get_put_tmp/origin
-chmod 777 get_put_tmp/origin
+require_binaries ./pelican ./pelican-server
+setup_test_root get-put 30
 
-# Setup env variables needed
-export PELICAN_FEDERATION_DIRECTORURL="https://$HOSTNAME:8444"
-export PELICAN_FEDERATION_REGISTRYURL="https://$HOSTNAME:8444"
-export PELICAN_TLSSKIPVERIFY=true
-export PELICAN_ORIGIN_ENABLEDIRECTREADS=true
 export PELICAN_SERVER_ENABLEUI=false
-export PELICAN_ORIGIN_RUNLOCATION=$PWD/xrootdRunLocation
-export PELICAN_CONFIGDIR=$PWD/get_put_tmp/config
-export PELICAN_REGISTRY_DBLOCATION=$PWD/get_put_tmp/config/test-registry.sql
-export PELICAN_DIRECTOR_DBLOCATION=$PWD/get_put_tmp/config/test-director.sql
-export PELICAN_OIDC_CLIENTID="sometexthere"
+export PELICAN_TLSSKIPVERIFY=true
+
+# Give the registry OIDC client credentials, which this test never uses.
+echo "placeholder-oidc-client-secret" > "${TEST_ROOT}/oidc-client-secret"
+export PELICAN_OIDC_CLIENTID="placeholder-oidc-client-id"
+export PELICAN_OIDC_CLIENTSECRETFILE="${TEST_ROOT}/oidc-client-secret"
+
+ORIGIN_DIR="${TEST_ROOT}/origin"
+mkdir -p "${ORIGIN_DIR}"
+if [ "$(id -u)" -eq 0 ]; then
+    chown xrootd: "${ORIGIN_DIR}"
+fi
+
+export PELICAN_ORIGIN_PORT=0
+export PELICAN_ORIGIN_RUNLOCATION="${TEST_ROOT}/origin-run"
 export PELICAN_ORIGIN_FEDERATIONPREFIX="/test"
-export PELICAN_ORIGIN_STORAGEPREFIX="$PWD/get_put_tmp/origin"
+export PELICAN_ORIGIN_STORAGEPREFIX="${ORIGIN_DIR}"
+export PELICAN_ORIGIN_ENABLEDIRECTREADS=true
 
-# Function to cleanup after test ends
-cleanup() {
-    local pid=$1  # Get the PID from the function argument
-    echo "Cleaning up..."
-    if [ ! -z "$pid" ]; then
-    echo "Sending SIGINT to PID $pid"
-    kill -SIGINT "$pid"
-    else
-    echo "No PID provided for cleanup."
-    fi
+# ---------------------------------------------------------------------------
+# 1. Start the federation
+# ---------------------------------------------------------------------------
 
-    # Clean up temporary files
-    rm -rf get_put_tmp
-    rm -rf xrootdRunLocation
+./pelican-server serve --module director --module registry --module origin -d &
+PIDS+=($!)
 
-    unset PELICAN_FEDERATION_DIRECTORURL
-    unset PELICAN_FEDERATION_REGISTRYURL
-    unset PELICAN_TLSSKIPVERIFY
-    unset PELICAN_ORIGIN_FEDERATIONPREFIX
-    unset PELICAN_ORIGIN_STORAGEPREFIX
-    unset PELICAN_SERVER_ENABLEUI
-    unset PELICAN_OIDC_CLIENTID
-    unset PELICAN_ORIGIN_ENABLEDIRECTREADS
-}
+wait_for_address_file "${PELICAN_RUNTIMEDIR}/pelican.addresses" "federation" "${PIDS[-1]}"
+FED_WEB_URL="$(read_address "${PELICAN_RUNTIMEDIR}/pelican.addresses" SERVER_EXTERNAL_WEB_URL)"
+FED_HOSTPORT="${FED_WEB_URL#https://}"
+wait_for_healthy "${FED_WEB_URL}" "federation"
 
-# Make a file to use for testing
-echo "This is some random content in the random file" > ./get_put_tmp/input.txt
+# ---------------------------------------------------------------------------
+# 2. Upload an object
+# ---------------------------------------------------------------------------
 
-if [ ! -f ./pelican ]; then
-  echo "Pelican executable does not exist in PWD. Exiting.."
-  exit 1
-fi
+echo "This is some random content in the random file" > "${TEST_ROOT}/input.txt"
 
-# Make a token to be used
-./pelican origin token create --audience "https://wlcg.cern.ch/jwt/v1/any" --issuer "https://`hostname`:8444" --scope "storage.read:/ storage.modify:/" --subject "origin"  --claim wlcg.ver=1.0 --lifetime 60 --private-key get_put_tmp/config/issuer.jwk > get_put_tmp/test-token.jwt
+within_budget ./pelican token create "pelican://${FED_HOSTPORT}/test" \
+    --read --write \
+    --audience "https://wlcg.cern.ch/jwt/v1/any" \
+    --subject "origin" \
+    --profile "wlcg" \
+    --lifetime 60 \
+    > "${TEST_ROOT}/token.jwt"
 
-echo "Token created"
-cat get_put_tmp/test-token.jwt
-
-# Run federation in the background
-federationServe="./pelican serve --module director --module registry --module origin -d"
-$federationServe &
-pid_federationServe=$!
-
-# Setup trap with the PID as an argument to the cleanup function
-trap 'cleanup $pid_federationServe' EXIT
-
-# Give the federation time to spin up:
-API_URL="https://$HOSTNAME:8444/api/v1.0/health"
-DESIRED_RESPONSE="HTTP/2 200"
-
-# Function to check if the response indicates all servers are running
-check_response() {
-    RESPONSE=$(curl -k -s -I -X GET "$API_URL" \
-                 -H "Content-Type: application/json") \
-
-    # Check if the response matches the desired output
-    if echo "$RESPONSE" | grep -q "$DESIRED_RESPONSE"; then
-        echo "Desired response received: $RESPONSE"
-        return 0
-    else
-        echo "Waiting for desired response..."
-        return 1
-    fi
-}
-
-# We don't want to do this loop for too long, indicates there is an error
-TOTAL_SLEEP_TIME=0
-
-# Loop until director, origin, and registry are running
-while check_response; [ $? -ne 0 ]
-do
-    sleep .5
-    TOTAL_SLEEP_TIME=$((TOTAL_SLEEP_TIME + 1))
-
-    # Break loop if we sleep for more than 10 seconds
-    if [ "$TOTAL_SLEEP_TIME" -gt 20 ]; then
-        echo "Total sleep time exceeded, exiting..."
-        echo "TEST FAILED"
-        exit 1
-    fi
-done
-
-# Run pelican object put
-./pelican object put ./get_put_tmp/input.txt pelican://$HOSTNAME:8444/test/input.txt -d -t get_put_tmp/test-token.jwt -L get_put_tmp/putOutput.txt
-
-# Check output of command
-if grep -q "Dumping response: HTTP/1.1 200 OK" get_put_tmp/putOutput.txt; then
-    echo "Uploaded bytes successfully!"
-else
-    echo "Did not upload correctly"
-    cat get_put_tmp/putOutput.txt
+# Accept either 201 (Created; correct) or 200 (incorrect, but what older
+# versions of XRootD return).
+if ! within_budget ./pelican object put "${TEST_ROOT}/input.txt" "pelican://${FED_HOSTPORT}/test/input.txt" \
+    -d -t "${TEST_ROOT}/token.jwt" -L "${TEST_ROOT}/put.log" \
+    || ! grep -q "Dumping response: HTTP/1.1 20" "${TEST_ROOT}/put.log"; then
+    cat "${TEST_ROOT}/put.log" || true
+    echo "TEST FAILED: The upload did not succeed"
     exit 1
 fi
 
-./pelican object get pelican://$HOSTNAME:8444/test/input.txt get_put_tmp/output.txt -d -t get_put_tmp/test-token.jwt -L get_put_tmp/getOutput.txt
+# ---------------------------------------------------------------------------
+# 3. Download the object
+# ---------------------------------------------------------------------------
 
-# Check output of command
-if grep -q "HTTP Transfer was successful" get_put_tmp/getOutput.txt; then
-    echo "Downloaded bytes successfully!"
-else
-    echo "Did not download correctly"
-    cat get_put_tmp/getOutput.txt
+if ! within_budget ./pelican object get "pelican://${FED_HOSTPORT}/test/input.txt" "${TEST_ROOT}/output.txt" \
+    -d -t "${TEST_ROOT}/token.jwt" -L "${TEST_ROOT}/get.log" \
+    || ! grep -q "HTTP Transfer was successful" "${TEST_ROOT}/get.log"; then
+    cat "${TEST_ROOT}/get.log" || true
+    echo "TEST FAILED: The download did not succeed"
     exit 1
 fi
 
-if grep -q "This is some random content in the random file" get_put_tmp/output.txt; then
-    echo "Content matches the uploaded file!"
-else
-    echo "Did not download correctly, content in downloaded file is different from the uploaded file"
-    echo "Contents of the downloaded file:"
-    cat get_put_tmp/output.txt
-    echo "Contents of uploaded file:"
-    cat get_put_tmp/input.txt
+if ! cmp "${TEST_ROOT}/input.txt" "${TEST_ROOT}/output.txt"; then
+    echo "TEST FAILED: The downloaded object differs from the uploaded one"
     exit 1
 fi
 
-exit 0
+echo "TEST PASSED"

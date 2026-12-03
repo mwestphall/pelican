@@ -1,6 +1,6 @@
 /***************************************************************
  *
- * Copyright (C) 2024, Pelican Project, Morgridge Institute for Research
+ * Copyright (C) 2025, Pelican Project, Morgridge Institute for Research
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you
  * may not use this file except in compliance with the License.  You may
@@ -21,11 +21,16 @@ package origin
 import (
 	"context"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
@@ -33,7 +38,9 @@ import (
 
 	"github.com/pelicanplatform/pelican/broker"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/utils"
 )
 
@@ -69,7 +76,25 @@ func getTransport() *http.Transport {
 	return proxyTransport
 }
 
-func proxyOrigin(resp http.ResponseWriter, req *http.Request) {
+func proxyOrigin(resp http.ResponseWriter, req *http.Request, engine *gin.Engine) {
+	log.Debugf("Origin broker proxy received request: %s %s", req.Method, req.URL.Path)
+
+	// Handle /metrics endpoint - route to gin engine for Prometheus metrics
+	if req.URL.Path == "/metrics" {
+		log.Debug("Origin broker proxy: routing /metrics to gin engine")
+		metrics.PelicanBrokerApiRequests.WithLabelValues("origin").Inc()
+		engine.ServeHTTP(resp, req)
+		return
+	}
+
+	// Handle /api endpoints - route to gin engine
+	if strings.HasPrefix(req.URL.Path, "/api") {
+		log.Debugf("Origin broker proxy: routing API request %s to gin engine", req.URL.Path)
+		metrics.PelicanBrokerApiRequests.WithLabelValues("origin").Inc()
+		engine.ServeHTTP(resp, req)
+		return
+	}
+	metrics.PelicanBrokerObjectRequests.Inc()
 	url := req.URL
 	url.Scheme = "https"
 	url.Host = param.Server_Hostname.GetString() + ":" + strconv.Itoa(param.Origin_Port.GetInt())
@@ -95,42 +120,88 @@ func proxyOrigin(resp http.ResponseWriter, req *http.Request) {
 }
 
 // Launch goroutines that continuously poll the broker
-func LaunchBrokerListener(ctx context.Context, egrp *errgroup.Group) (err error) {
+func LaunchBrokerListener(ctx context.Context, egrp *errgroup.Group, engine *gin.Engine) (err error) {
 	listenerChan := make(chan any)
+	externalWebUrl, err := url.Parse(param.Server_ExternalWebUrl.GetString())
+	if err != nil {
+		return
+	}
+	originUrl, err := url.Parse(param.Origin_Url.GetString())
+	if err != nil {
+		return
+	}
+
+	// The origin is registered under its external web URL, so we use that
+	// as the prefix for token authentication regardless of which address
+	// we're polling for. This ensures the broker can verify our tokens
+	// against the registered namespace.
+	registeredPrefix := server_structs.GetOriginNs(externalWebUrl.Host)
+
 	// Startup 5 continuous polling routines
 	for cnt := 0; cnt < 5; cnt += 1 {
-		err = broker.LaunchRequestMonitor(ctx, egrp, listenerChan)
+		err = broker.LaunchRequestMonitor(ctx, egrp, server_structs.OriginType, externalWebUrl.Host, registeredPrefix, listenerChan)
+		if err != nil {
+			return
+		}
+		err = broker.LaunchRequestMonitor(ctx, egrp, server_structs.OriginType, originUrl.Host, registeredPrefix, listenerChan)
 		if err != nil {
 			return
 		}
 	}
 	// Start routine which receives the reverse listener and then launches
 	// a simple proxying HTTPS server for that connection
-	egrp.Go(func() (err error) {
+	egrp.Go(func() error {
 		for {
 			select {
 			case <-ctx.Done():
-				return
+				return nil
 			case res := <-listenerChan:
 				if err, ok := res.(error); ok {
 					log.Errorln("Callback failed:", err)
 					break
 				}
-				listener, ok := res.(net.Listener)
+				brokerListener, ok := res.(broker.BrokerListener)
 				if !ok {
 					log.Errorln("Failed to determine callback result:", res)
 					break
 				}
-				srv := http.Server{
-					Handler: http.HandlerFunc(proxyOrigin),
+				listener := brokerListener.Listener
+				logFields := log.Fields{
+					"request_id":  brokerListener.RequestId,
+					"remote_addr": listener.Addr().String(),
 				}
-				go func() {
+				log.WithFields(logFields).Debug("Origin received broker reverse connection")
+				// Surface the http.Server's internal errors (TLS handshake
+				// failures, malformed requests, etc.) through logrus so we
+				// can diagnose flaky broker tunnel connections. Without this,
+				// the http.Server logs to os.Stderr which gets swallowed in
+				// the test harness, leaving us blind when the tunnel's TLS
+				// handshake silently times out (a challenge during TestBrokerApi
+				// flakiness).
+				// WriterLevel starts a background scanner goroutine backed by an
+				// os.Pipe; keep a handle so it is closed when this one-shot
+				// connection finishes, otherwise every broker connection leaks
+				// the goroutine and the pipe's file descriptors.
+				brokerWarnWriter := log.StandardLogger().WriterLevel(log.WarnLevel)
+				srvLogger := stdlog.New(brokerWarnWriter, "broker-server: ", 0)
+				srv := http.Server{
+					Handler:           http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) { proxyOrigin(resp, req, engine) }),
+					ErrorLog:          srvLogger,
+					ReadHeaderTimeout: 30 * time.Second,
+				}
+				metrics.PelicanBrokerConnections.WithLabelValues("origin").Inc()
+				// Use a local err so concurrent broker connections don't
+				// race on a shared named return; the data race detector
+				// flagged this in TestBrokerApi.
+				go func(fields log.Fields) {
+					defer brokerWarnWriter.Close()
 					// A one-shot listener should do a single "accept" then shutdown.
-					err = srv.Serve(listener)
-					if !errors.Is(err, net.ErrClosed) {
-						log.Errorln("Failed to serve reverse connection:", err)
+					log.WithFields(fields).Debug("Origin starting to serve broker reverse connection")
+					serveErr := srv.Serve(listener)
+					if !errors.Is(serveErr, net.ErrClosed) {
+						log.WithFields(fields).WithError(serveErr).Error("Failed to serve reverse connection")
 					}
-				}()
+				}(logFields)
 			}
 		}
 	})

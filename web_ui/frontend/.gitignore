@@ -4,13 +4,23 @@
 /node_modules
 /.pnp
 .pnp.js
+# pnpm falls back to a store inside the project when its global store is on a
+# different filesystem (e.g. the bind mount used by `make web-build USE_DOCKER=1`)
+/.pnpm-store
+
+# This project uses pnpm; pnpm-lock.yaml is the committed lockfile. Ignore the
+# other package managers' lockfiles so that an accidental `npm install` or
+# `yarn install` cannot commit a second, conflicting source of truth.
+/package-lock.json
+/yarn.lock
 
 # testing
 /coverage
 
 # next.js
 /.next/
-/out/
+/out/*
+!/out/placeholder
 
 # production
 /build
@@ -33,3 +43,17 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# generated files
+/public/data/error_codes.json
+# copied from @pelicanplatform/web-client by the copy-sw npm script
+/public/downloadServiceWorker.js
+
+# Playwright
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
+/e2e/.env

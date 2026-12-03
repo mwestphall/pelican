@@ -1,3 +1,5 @@
+//go:build client
+
 /***************************************************************
  *
  * Copyright (C) 2023, University of Nebraska-Lincoln
@@ -88,7 +90,7 @@ func (pb *progressBars) launchDisplay(ctx context.Context) {
 			progressCtr.Wait()
 		}()
 
-		tickDuration := 200 * time.Millisecond
+		tickDuration := 500 * time.Millisecond
 		ticker := time.NewTicker(tickDuration)
 		defer ticker.Stop()
 		pbMap := make(map[string]*progressBar)
@@ -98,19 +100,30 @@ func (pb *progressBars) launchDisplay(ctx context.Context) {
 				return ctx.Err()
 			case <-pb.done:
 				for path := range pbMap {
+					// The deferred `progressCtr.Wait()` above will handle final cleanup.
 					pbMap[path].bar.Abort(true)
-					pbMap[path].bar.Wait()
 				}
 				return nil
 			case <-ticker.C:
 				func() {
-					pb.lock.RLock()
-					defer pb.lock.RUnlock()
+					pb.lock.Lock()
+					defer pb.lock.Unlock()
 					for path := range pbMap {
 						pbMap[path].xfer = -1
 					}
 					for path := range pb.status {
-						if pbMap[path] == nil {
+						newStatus := pb.status[path]
+						// If the transfer has completed, stop tracking its status.
+						// Update its progress bar one final time, if it already exists.
+						// (At this point, a new bar would only be visual clutter.)
+						if newStatus.completed {
+							delete(pb.status, path)
+							if pbMap[path] == nil {
+								continue
+							}
+						}
+						// If the transfer is still ongoing, create its progress bar.
+						if !newStatus.completed && pbMap[path] == nil {
 							pbMap[path] = &progressBar{
 								bar: progressCtr.AddBar(0,
 									mpb.PrependDecorators(
@@ -122,13 +135,14 @@ func (pb *progressBars) launchDisplay(ctx context.Context) {
 										decor.OnComplete(decor.Name(" ] "), ""),
 										decor.OnComplete(decor.EwmaSpeed(decor.SizeB1024(0), "% .2f", 15), "Done!"),
 									),
+									mpb.BarRemoveOnComplete(),
 								),
 							}
 						}
 						oldStatus := pbMap[path].progressStatus
-						newStatus := pb.status[path]
 						if oldStatus.size == 0 && newStatus.size > 0 {
 							pbMap[path].bar.SetTotal(newStatus.size, false)
+							pbMap[path].bar.EnableTriggerComplete()
 						}
 						pbMap[path].bar.EwmaSetCurrent(newStatus.xfer, tickDuration)
 						pbMap[path].progressStatus = newStatus
@@ -142,7 +156,6 @@ func (pb *progressBars) launchDisplay(ctx context.Context) {
 					for _, path := range toDelete {
 						bar := pbMap[path].bar
 						bar.Abort(true)
-						bar.Wait()
 						delete(pbMap, path)
 					}
 				}()

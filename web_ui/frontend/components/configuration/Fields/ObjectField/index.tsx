@@ -9,6 +9,9 @@ import ExportForm from './ExportForm';
 import LotForm from './LotForm';
 import PathForm from './PathForm';
 import AuthorizationTemplateForm from './AuthorizationTemplateForm';
+import PolicyDefinitionForm from './PolicyDefinitionForm';
+import StorageDirForm from './StorageDirForm';
+import TieringTargetForm from './TieringTargetForm';
 
 export {
   AuthorizationTemplateForm,
@@ -21,4 +24,7 @@ export {
   ExportForm,
   LotForm,
   PathForm,
+  PolicyDefinitionForm,
+  StorageDirForm,
+  TieringTargetForm,
 };
